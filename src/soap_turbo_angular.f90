@@ -315,6 +315,44 @@ module soap_turbo_angular
 
 
 
+!**************************************************************************
+! The Plm part of plm_with_der, to lmax only, the same values.
+  subroutine plm_no_der(lmax, kmax, x, pa, pb, plm)
+
+    implicit none
+    integer, intent(in) :: lmax, kmax
+    real(dp), intent(in) :: x, pa(kmax), pb(kmax)
+    real(dp), intent(out) :: plm(kmax)
+    real(dp) :: sq, x2
+    integer :: l, m, k0
+
+    x2 = x*x
+    sq = dsqrt(1.d0 - x2)
+    plm(1) = 1.d0
+    if( lmax > 0 )then
+      plm(2) = x
+      plm(3) = - sq
+    end if
+    if( lmax > 1 )then
+      plm(4) = 1.5d0*x2 - 0.5d0
+      plm(5) = -3.d0 * x * sq
+      plm(6) = 3.d0 - 3.d0*x2
+    end if
+    do l = 3, lmax
+      k0 = 1 + l*(l+1)/2
+!$omp simd
+      do m = 0, l-2
+        plm(k0+m) = pa(k0+m)*x*plm(k0+m-l) - pb(k0+m)*plm(k0+m-2*l+1)
+      end do
+      plm(k0+l-1) = x * dfloat(2*l-1) * plm(k0-1)
+      plm(k0+l) = - dfloat(2*l-1) * sq * plm(k0-1)
+    end do
+  return
+  end subroutine
+!**************************************************************************
+
+
+
 
 
 
@@ -565,6 +603,14 @@ module soap_turbo_angular
 ! rad_ratio, when present, replaces exp_coeff_rad_der: rad_ratio(l+1, k) =
 ! prefl_rad_der(l)/prefl(l) - sig_fac, and er(k) = rad_ratio(l+1)*e(k).
 !
+! With rad_ratio, ea and ep are left to soap_contract away from the z axis
+! (x = cos(t), rho(l) = prefl(l)/prefl(l-1)):
+!   ea(l,m) = -i m e(l,m)/sin(t)
+!   ep(l,m) = [(l+m) preflm(l,m)/preflm(l-1,m) rho(l) e(l-1,m) - l x e(l,m)]/sin(t)
+! rad_ratio rows: 1..lmax+1 the factors above, lmax+2..2*lmax+2 rho(0..lmax),
+! 2*lmax+3 a flag, 0 derived, 1 stored. ep cancels near the axis: pairs with
+! x^2 > polar_x2 keep the stored columns.
+!
   subroutine get_angular_expansion_coefficients(n_sites, n_neigh, thetas, phis, rjs, atom_sigma_in, &
                                                 atom_sigma_scaling, rcut, lmax, &
                                                 eimphi, preflm, plm_array, prefl, prefm, fact_array, &
@@ -601,6 +647,8 @@ module soap_turbo_angular
     real(dp), allocatable :: t_plm_array(:), t_prefl(:), t_prefl_rad_der(:)
     logical :: do_this, do_ratio
     integer :: n_pairs, l
+!   cos^2(t) above which a pair keeps the stored derivative columns.
+    real(dp), parameter :: polar_x2 = 0.9d0
 
     kmax = 1 + lmax*(lmax+1)/2 + lmax
     rcut2 = rcut*rcut
@@ -666,7 +714,10 @@ module soap_turbo_angular
             if( do_ratio )then
               do l = 0, lmax
                 rad_ratio(l+1, k) = 0.d0
+                rad_ratio(lmax+2+l, k) = 0.d0
               end do
+!             the three columns are zeroed above, so read them as stored
+              rad_ratio(2*lmax+3, k) = 1.d0
             else
               do kk = 1, kmax
                 exp_coeff_rad_der(kk, k) = (0.d0, 0.d0)
@@ -693,7 +744,32 @@ module soap_turbo_angular
                                  factors_only = do_derivatives )
         end if
 
-        if( do_derivatives )then
+        if( do_ratio .and. x*x <= polar_x2 )then
+!         ea and ep are left to soap_contract; e as below, the same bits.
+          if( dabs(x) > 1.d0 ) write(*,*) "Bad arguments for associated Legendre polynomial"
+          call plm_no_der(lmax, kmax, x, plm_a, plm_b, plm_array_der)
+          sig_fac = 2.d0 * atom_sigma_scaling(i_sp) / atom_sigma
+          do l = 0, lmax
+            if( t_prefl(l) /= 0.d0 )then
+              rad_ratio(l+1, k) = t_prefl_rad_der(l) / t_prefl(l) - sig_fac
+            else
+              rad_ratio(l+1, k) = -sig_fac
+            end if
+          end do
+!         rho(0) multiplies a zero; where prefl(l-1) underflows so does
+!         e(l-1,m), and rho(l) = 0 gives the same product.
+          rad_ratio(lmax+2, k) = 0.d0
+          do l = 1, lmax
+            if( t_prefl(l-1) /= 0.d0 )then
+              rad_ratio(lmax+2+l, k) = t_prefl(l) / t_prefl(l-1)
+            else
+              rad_ratio(lmax+2+l, k) = 0.d0
+            end if
+          end do
+          rad_ratio(2*lmax+3, k) = 0.d0
+          call ang_fill_pair_e(kmax, lmax, amplitude, preflm(1:kmax), plm_array_der(1:kmax), &
+                               t_prefl, t_prefm, exp_coeff(:, k), t_wk(:, 1), t_wk(:, 2))
+        else if( do_derivatives )then
 !         Plm up to lmax+1; its first kmax entries are the lmax array, which is
 !         why plm_array itself is not filled again here
           if( dabs(x) > 1.d0 ) write(*,*) "Bad arguments for associated Legendre polynomial"
@@ -710,7 +786,9 @@ module soap_turbo_angular
               else
                 rad_ratio(l+1, k) = -sig_fac
               end if
+              rad_ratio(lmax+2+l, k) = 0.d0
             end do
+            rad_ratio(2*lmax+3, k) = 1.d0
             call ang_fill_pair_noer(kmax, lmax, amplitude, preflm(1:kmax), plm_array_der(1:kmax), &
                                     plm_array_div_sin, plm_array_der_mul_sin, t_prefl, t_prefm, &
                                     exp_coeff(:, k), exp_coeff_azi_der(:, k), exp_coeff_pol_der(:, k), &
@@ -841,6 +919,43 @@ module soap_turbo_angular
     end do
 
   end subroutine ang_fill_pair_noer
+!**************************************************************************
+
+
+
+!**************************************************************************
+!
+! The e part of ang_fill_pair_noer alone, the same bits.
+!
+  subroutine ang_fill_pair_e(kmax, lmax, amplitude, preflm, plm, pl, pm, e, tr, ti)
+
+    implicit none
+
+    integer, intent(in) :: kmax, lmax
+    real(dp), intent(in) :: amplitude, preflm(kmax), plm(kmax)
+    real(dp), intent(in) :: pl(0:lmax)
+    complex(dp), intent(in) :: pm(0:lmax)
+    complex(dp), intent(out) :: e(kmax)
+    real(dp), intent(out) :: tr(kmax), ti(kmax)
+    real(dp) :: u, v
+    integer :: l, m, k
+
+    k = 0
+    do l = 0, lmax
+      do m = 0, l
+        k = k + 1
+        tr(k)  = pl(l)  * dble(pm(m))
+        ti(k)  = pl(l)  * aimag(pm(m))
+      end do
+    end do
+
+    do k = 1, kmax
+      u = amplitude * preflm(k)
+      v = u * plm(k)
+      e(k) = cmplx(v * tr(k), v * ti(k), dp)
+    end do
+
+  end subroutine ang_fill_pair_e
 !**************************************************************************
 
 

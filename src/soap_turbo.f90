@@ -506,9 +506,10 @@ module soap_turbo_desc
     call ensure_complex_buffer( wc_ang_pol,  int(k_max,i64)*nb_pair )
     radial_exp_coeff_der     (1:n_max, 1:n_atom_pairs)        => wr_rad_der (1:int(n_max,i64)*nb_pair)
     if( do_contract )then
-!     soap_contract takes the radial derivative from the per-l factors; a dummy
-      call ensure_real_buffer   ( wr_ang_rl,   int(l_max+1,i64)*nb_pair )
-      ang_rl(1:l_max+1, 1:n_atom_pairs)                       => wr_ang_rl  (1:int(l_max+1,i64)*nb_pair)
+!     soap_contract takes the radial derivative from the per-l factors; a dummy.
+!     Rows: c(l), rho(l), and a flag, 1 if A_a and A_p are stored, 0 if derived.
+      call ensure_real_buffer   ( wr_ang_rl,   int(2*l_max+3,i64)*nb_pair )
+      ang_rl(1:2*l_max+3, 1:n_atom_pairs)                     => wr_ang_rl  (1:int(2*l_max+3,i64)*nb_pair)
       call ensure_complex_buffer( wc_ang_rad,  int(k_max,i64) )
       angular_exp_coeff_rad_der(1:k_max, 1:1)                 => wc_ang_rad (1:int(k_max,i64))
     else
@@ -1856,6 +1857,10 @@ module soap_turbo_desc
 ! A_r(k) = c(l) A(k), c from wr_ang_rl, so sum_k Re(A_r H*) is taken per l
 ! from the A sum: sum_l c(l) sum_{k of l} Re(A H*).
 !
+! Pairs flagged 0 in wr_ang_rl form A_a and A_p from A, s = sin(t), x = cos(t):
+!   A_a(k) = -i m A(k)/s,  A_p(k) = [gt(k) rho(l) A(k-l) - l x A(k)]/s,
+! gt(k) = (l+m) preflm(k)/preflm(k-l), 0 for m = l; per l, p4 sums gt A(k-l).
+!
   subroutine soap_contract(soap, G, sgn, pair)
 
     implicit none
@@ -1874,13 +1879,16 @@ module soap_turbo_desc
     real(dp) :: fourpi, sq2, base, x, qg, inv
     real(dp) :: ar, ai, br, cr, ci, er, ei, f_rad, f_azi, f_pol
     real(dp) :: sin_t, cos_t, sin_f, cos_f, inv_r
+    real(dp) :: sinv, bs, bx
+    real(dp), allocatable :: gm(:), gt(:), preflm(:), rs(:), xl(:)
+    logical :: derive
     integer :: i, j, k, k2, k3, kb, l, m, n, np, counter, n_max, k_max, l_max, n_soap, n_pairs
     integer :: n_lo, n_hi, n0, t, q
     integer(i64) :: nb_pair
 !   Pair loop block: nb radial indices whose four sums stay in registers
 !   over the whole k loop
     integer, parameter :: nb = 8
-    real(dp) :: a1(nb), a2(nb), a3(nb), a4(nb), p(nb)
+    real(dp) :: a1(nb), a2(nb), a3(nb), a4(nb), p(nb), p4(nb)
 
     if( .not. ct_ready )then
       write(*,*) "ERROR: soap_contract needs get_soap called with contract = .true. first"
@@ -1895,7 +1903,7 @@ module soap_turbo_desc
     nb_pair = int(n_pairs, i64)
     cnk(1:k_max, 1:n_max, 1:ct_n_sites) => wc_cnk(1:int(k_max,i64)*int(n_max,i64)*int(ct_n_sites,i64))
     A  (1:k_max, 1:n_pairs) => wc_ang    (1:int(k_max,i64)*nb_pair)
-    cl (1:l_max+1, 1:n_pairs) => wr_ang_rl(1:int(l_max+1,i64)*nb_pair)
+    cl (1:2*l_max+3, 1:n_pairs) => wr_ang_rl(1:int(2*l_max+3,i64)*nb_pair)
     A_a(1:k_max, 1:n_pairs) => wc_ang_azi(1:int(k_max,i64)*nb_pair)
     A_p(1:k_max, 1:n_pairs) => wc_ang_pol(1:int(k_max,i64)*nb_pair)
     r  (1:n_max, 1:n_pairs) => wr_rad    (1:int(n_max,i64)*nb_pair)
@@ -1903,6 +1911,19 @@ module soap_turbo_desc
 
     fourpi = 4.d0*dacos(-1.d0)
     sq2 = dsqrt(2.d0)
+
+!   m and gt(k), for the pairs whose A_a and A_p are formed from A
+    allocate( gm(1:k_max), gt(1:k_max), preflm(1:k_max) )
+    call get_preflm(preflm, l_max)
+    do l = 0, l_max
+      kb = 1 + l*(l+1)/2
+      do m = 0, l
+        gm(kb+m) = dfloat(m)
+        gt(kb+m) = 0.d0
+        if( m < l ) gt(kb+m) = dfloat(l+m) * preflm(kb+m) / preflm(kb+m-l)
+      end do
+    end do
+    deallocate( preflm )
 
     allocate( k_first(1:ct_n_sites) )
     k2 = 0
@@ -1953,12 +1974,14 @@ module soap_turbo_desc
 !$omp parallel default(none) &
 !$omp shared(soap, G, sgn, pair, cnk, A, cl, A_a, A_p, r, rd, k_first, n_max, k_max, l_max, n_soap, &
 !$omp        fourpi, sq2, ct_n_sites, ct_n_neigh, ct_sqrt_dot_p, ct_compress, ct_P_nonzero, ct_P_i, ct_P_j, &
-!$omp        ct_P_el, ct_skip, ct_n_soap_unc, ct_rjs, ct_sin_t, ct_cos_t, ct_sin_f, ct_cos_f, nlist, ncnt, col_dense) &
+!$omp        ct_P_el, ct_skip, ct_n_soap_unc, ct_rjs, ct_sin_t, ct_cos_t, ct_sin_f, ct_cos_f, nlist, ncnt, col_dense, &
+!$omp        gm, gt) &
 !$omp private(i, j, k, k2, k3, kb, l, m, n, np, q, counter, base, x, qg, inv, ar, ai, br, &
 !$omp         cr, ci, er, ei, n_lo, n_hi, f_rad, f_azi, f_pol, sin_t, cos_t, sin_f, cos_f, inv_r, &
-!$omp         n0, t, a1, a2, a3, a4, p, Gp, Gu, Y, Hr, Hi, acc)
+!$omp         n0, t, a1, a2, a3, a4, p, p4, Gp, Gu, Y, Hr, Hi, acc, sinv, bs, bx, derive, rs, xl)
     allocate( Gp(1:n_soap), Gu(1:ct_n_soap_unc), Y(1:n_max, 1:n_max, 0:l_max), &
-              Hr(1:n_max, 1:k_max), Hi(1:n_max, 1:k_max), acc(1:n_max, 1:5) )
+              Hr(1:n_max, 1:k_max), Hi(1:n_max, 1:k_max), acc(1:n_max, 1:6), &
+              rs(0:l_max), xl(0:l_max) )
 !$omp do schedule(dynamic, 16)
     do i = 1, ct_n_sites
 !     ---- back through the normalisation and the compression
@@ -2056,6 +2079,19 @@ module soap_turbo_desc
             n_hi = n
           end if
         end do
+!       The A_p sum of l is rs(l) p4 - xl(l) p; stored columns: rs = 1, xl = 0.
+        derive = ( cl(2*l_max+3, k2) == 0.d0 )
+        if( derive )then
+          sinv = 1.d0 / ct_sin_t(k2)
+          do l = 0, l_max
+            rs(l) = cl(l_max+2+l, k2) * sinv
+            xl(l) = dfloat(l) * ct_cos_t(k2) * sinv
+          end do
+        else
+          sinv = 1.d0
+          rs = 1.d0
+          xl = 0.d0
+        end if
 !       k outer, n inner in blocks of nb held in registers across k; each
 !       accumulator still sums in k order. The generic loop takes the rest.
 !       Per l, the A sum p goes into a1 and c(l)*p into a2, the A_r sum.
@@ -2068,32 +2104,43 @@ module soap_turbo_desc
           do l = 0, l_max
             kb = 1 + l*(l+1)/2
             p = 0.d0
+            p4 = 0.d0
             do k = kb, kb + l
               ar = dble(A  (k, k2))
               ai = aimag(A  (k, k2))
-              cr = dble(A_a(k, k2))
-              ci = aimag(A_a(k, k2))
-              er = dble(A_p(k, k2))
-              ei = aimag(A_p(k, k2))
+              if( derive )then
+                cr = gm(k)*ai
+                ci = -(gm(k)*ar)
+                er = gt(k)*dble(A(k-l, k2))
+                ei = gt(k)*aimag(A(k-l, k2))
+              else
+                cr = dble(A_a(k, k2))
+                ci = aimag(A_a(k, k2))
+                er = dble(A_p(k, k2))
+                ei = aimag(A_p(k, k2))
+              end if
 !             Real parts, then imaginary: one loop with both spills the sums.
 !$omp simd
               do t = 1, nb
                 p (t) = p (t) + ar*Hr(n0+t-1, k)
                 a3(t) = a3(t) + cr*Hr(n0+t-1, k)
-                a4(t) = a4(t) + er*Hr(n0+t-1, k)
+                p4(t) = p4(t) + er*Hr(n0+t-1, k)
               end do
 !$omp simd
               do t = 1, nb
                 p (t) = p (t) + ai*Hi(n0+t-1, k)
                 a3(t) = a3(t) + ci*Hi(n0+t-1, k)
-                a4(t) = a4(t) + ei*Hi(n0+t-1, k)
+                p4(t) = p4(t) + ei*Hi(n0+t-1, k)
               end do
             end do
             br = cl(l+1, k2)
+            bs = rs(l)
+            bx = xl(l)
 !$omp simd
             do t = 1, nb
               a1(t) = a1(t) + p(t)
               a2(t) = a2(t) + br*p(t)
+              a4(t) = a4(t) + (bs*p4(t) - bx*p(t))
             end do
           end do
           acc(n0:n0+nb-1, 1) = a1
@@ -2106,26 +2153,36 @@ module soap_turbo_desc
           acc(n0:n_hi, 1:4) = 0.d0
           do l = 0, l_max
             kb = 1 + l*(l+1)/2
-            acc(n0:n_hi, 5) = 0.d0
+            acc(n0:n_hi, 5:6) = 0.d0
             do k = kb, kb + l
               ar = dble(A  (k, k2))
               ai = aimag(A  (k, k2))
-              cr = dble(A_a(k, k2))
-              ci = aimag(A_a(k, k2))
-              er = dble(A_p(k, k2))
-              ei = aimag(A_p(k, k2))
+              if( derive )then
+                cr = gm(k)*ai
+                ci = -(gm(k)*ar)
+                er = gt(k)*dble(A(k-l, k2))
+                ei = gt(k)*aimag(A(k-l, k2))
+              else
+                cr = dble(A_a(k, k2))
+                ci = aimag(A_a(k, k2))
+                er = dble(A_p(k, k2))
+                ei = aimag(A_p(k, k2))
+              end if
 !$omp simd
               do n = n0, n_hi
                 acc(n, 5) = acc(n, 5) + ar*Hr(n, k) + ai*Hi(n, k)
                 acc(n, 3) = acc(n, 3) + cr*Hr(n, k) + ci*Hi(n, k)
-                acc(n, 4) = acc(n, 4) + er*Hr(n, k) + ei*Hi(n, k)
+                acc(n, 6) = acc(n, 6) + er*Hr(n, k) + ei*Hi(n, k)
               end do
             end do
             br = cl(l+1, k2)
+            bs = rs(l)
+            bx = xl(l)
 !$omp simd
             do n = n0, n_hi
               acc(n, 1) = acc(n, 1) + acc(n, 5)
               acc(n, 2) = acc(n, 2) + br*acc(n, 5)
+              acc(n, 4) = acc(n, 4) + (bs*acc(n, 6) - bx*acc(n, 5))
             end do
           end do
         end if
@@ -2136,7 +2193,7 @@ module soap_turbo_desc
           f_pol = f_pol + r(n, k2)*acc(n, 4)
         end do
         f_rad = fourpi*f_rad
-        f_azi = fourpi*f_azi
+        f_azi = fourpi*(sinv*f_azi)
         f_pol = fourpi*f_pol
         sin_t = ct_sin_t(k2)
         cos_t = ct_cos_t(k2)
@@ -2150,10 +2207,10 @@ module soap_turbo_desc
       end do
     end do
 !$omp end do
-    deallocate( Gp, Gu, Y, Hr, Hi, acc )
+    deallocate( Gp, Gu, Y, Hr, Hi, acc, rs, xl )
 !$omp end parallel
 
-    deallocate( k_first, nlist, ncnt, col_dense )
+    deallocate( k_first, nlist, ncnt, col_dense, gm, gt )
 
   end subroutine soap_contract
 !**************************************************************************
