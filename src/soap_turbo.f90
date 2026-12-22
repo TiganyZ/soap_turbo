@@ -709,10 +709,17 @@ module soap_turbo_desc
 !$omp private(i, j, k, amplitude)
   do i = 1, n_sites
 !   It is messy with the prefactor in spherical harmonics but we need to be sure because of the central atom below
-    if( n_neigh(i) > 0 ) call cnk_add_pairs(2*k_max, n_max, n_neigh(i), 4.d0*pi, &
-                                            radial_exp_coeff(:, k_first(i)+1:k_first(i)+n_neigh(i)), &
-                                            ang_re(:, k_first(i)+1:k_first(i)+n_neigh(i)), &
-                                            cnk_re(:, :, i), cnk_opaque_zero)
+!   cnk += 4 pi ang rad^T on the real views: one dgemm from 16 pairs, below
+!   which its call costs more than the pair loop.
+    if( n_neigh(i) >= 16 )then
+      call dgemm("N", "T", 2*k_max, n_max, n_neigh(i), 4.d0*pi, ang_re(1, k_first(i)+1), 2*k_max, &
+                 radial_exp_coeff(1, k_first(i)+1), n_max, 1.d0, cnk_re(1, 1, i), 2*k_max)
+    else if( n_neigh(i) > 0 )then
+      call cnk_add_pairs(2*k_max, n_max, n_neigh(i), 4.d0*pi, &
+                         radial_exp_coeff(:, k_first(i)+1:k_first(i)+n_neigh(i)), &
+                         ang_re(:, k_first(i)+1:k_first(i)+n_neigh(i)), &
+                         cnk_re(:, :, i), cnk_opaque_zero)
+    end if
     do k = 1, species_multiplicity(i)
       j = species(k, i)
       if( basis == "poly3gauss" .and. central_weight(j) /= 0.d0 )then
