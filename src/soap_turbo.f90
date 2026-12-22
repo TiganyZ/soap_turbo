@@ -47,6 +47,7 @@ module soap_turbo_desc
  private :: int32
  private :: int64
  private :: dump_cnk_on
+ private :: dump_radial_on
 
 
   contains
@@ -62,6 +63,24 @@ module soap_turbo_desc
     dump_cnk_on = length > 0
   end function dump_cnk_on
 !**************************************************************************
+! Whether the TURBOGAP_DUMP_RADIAL debug dump is requested.
+  logical function dump_radial_on()
+    implicit none
+    character(len=32) :: value
+    integer :: length
+
+    call get_environment_variable( "TURBOGAP_DUMP_RADIAL", value, length )
+    dump_radial_on = length > 0
+  end function dump_radial_on
+!**************************************************************************
+! Whether any debug dump is requested: the dumps read per-pair host arrays,
+! which a batch built on the device does not fill.
+  logical function soap_dumps_on()
+    implicit none
+
+    soap_dumps_on = dump_cnk_on() .or. dump_radial_on()
+  end function soap_dumps_on
+!**************************************************************************
 
 !**************************************************************************
   subroutine get_soap(n_sites, n_neigh, n_species, species, species_multiplicity, n_atom_pairs, mask, rjs, &
@@ -73,7 +92,8 @@ module soap_turbo_desc
                       soap_d,  soap_cart_der_d, n_neigh_d,&
                       & W_d, S_d, multiplicity_array_d,&
                       & st_W_d, st_S_d, st_multiplicity_array_d,&
-                      & recompute_basis, cublas_handle , gpu_stream, keep_expansion, xyz_d)
+                      & recompute_basis, cublas_handle , gpu_stream, keep_expansion, xyz_d, &
+                      & rjs_dev, mask_dev)
 
     !, time_misca,time_get_rad, time_get_ang, time_get_cart)
 
@@ -107,6 +127,10 @@ module soap_turbo_desc
 ! The pair vectors behind rjs on the device, 3 x n_atom_pairs; with them thetas
 ! and phis are not read.
  type(c_ptr), intent(in), optional :: xyz_d
+! rjs and mask (bool) of a batch built on the device, used in their place and
+! freed here as the copies would be.
+ type(c_ptr), intent(in), optional :: rjs_dev
+ type(c_ptr), intent(in), optional :: mask_dev
  logical, intent(in) :: do_timing
  logical, intent(in) :: compress_soap
  logical, intent(in), target :: mask(:,:)
@@ -140,8 +164,6 @@ module soap_turbo_desc
 ! Debug dump of the radial expansion coefficients (see TURBOGAP_DUMP_RADIAL)
  real(c_double), allocatable, target :: rad_exp_dump(:,:)
  complex(c_double_complex), allocatable, target :: ang_rad_der_dump(:,:)
-  character(len=32) :: dump_env
- integer :: dump_len
  complex(c_double_complex), allocatable, target :: angular_exp_coeff_pol_der(:,:)
  complex(c_double_complex), allocatable, target :: eimphi(:)
  complex(c_double_complex), allocatable, target :: prefm(:)
@@ -670,13 +692,17 @@ time2 = MPI_wtime()
   
 ! Sent as Fortran logicals and made bool on the device, not converted here
 ! pair by pair.
-  st_mask_d = n_atom_pairs*n_species*sizeof(mask(1,1))
-  call gpu_malloc_async(mask_int_d, st_mask_d, gpu_stream)
-  call cpy_htod(c_loc(mask), mask_int_d, st_mask_d, gpu_stream)
-  st_mask_d = n_atom_pairs*n_species*sizeof(mask_elem)
-  call gpu_malloc_async(mask_d, st_mask_d, gpu_stream)
-  call gpu_logical_to_bool(mask_int_d, mask_d, n_atom_pairs*n_species, gpu_stream)
-  call gpu_free_async(mask_int_d, gpu_stream)
+  if( present(mask_dev) )then
+     mask_d = mask_dev
+  else
+     st_mask_d = n_atom_pairs*n_species*sizeof(mask(1,1))
+     call gpu_malloc_async(mask_int_d, st_mask_d, gpu_stream)
+     call cpy_htod(c_loc(mask), mask_int_d, st_mask_d, gpu_stream)
+     st_mask_d = n_atom_pairs*n_species*sizeof(mask_elem)
+     call gpu_malloc_async(mask_d, st_mask_d, gpu_stream)
+     call gpu_logical_to_bool(mask_int_d, mask_d, n_atom_pairs*n_species, gpu_stream)
+     call gpu_free_async(mask_int_d, gpu_stream)
+  end if
 
   st_do_central_d= n_species*sizeof(do_central(1))
   call gpu_malloc_async(do_central_d, st_do_central_d, gpu_stream)
@@ -717,8 +743,12 @@ time2 = MPI_wtime()
   call gpu_malloc_async(i_end_d, st_size_i_end, gpu_stream)
   call cpy_htod(c_loc(i_end),i_end_d,st_size_i_end, gpu_stream)
 
-  call gpu_malloc_async(rjs_d,st_n_atom_pairs_double, gpu_stream)
-  call cpy_htod(c_loc(rjs),rjs_d, st_n_atom_pairs_double,gpu_stream)
+  if( present(rjs_dev) )then
+     rjs_d = rjs_dev
+  else
+     call gpu_malloc_async(rjs_d,st_n_atom_pairs_double, gpu_stream)
+     call cpy_htod(c_loc(rjs),rjs_d, st_n_atom_pairs_double,gpu_stream)
+  end if
 
   call gpu_malloc_async(n_neigh_d,st_n_sites_int,gpu_stream)
   call cpy_htod(c_loc(n_neigh),n_neigh_d, st_n_sites_int,gpu_stream)
@@ -865,8 +895,7 @@ time2 = MPI_wtime()
 ! precision, for a direct comparison against the CPU build. Enabled by setting
 ! TURBOGAP_DUMP_RADIAL; off by default. The layout is (n_max, n_atom_pairs) on
 ! both sides, so the two files are diffable line for line.
-  call get_environment_variable( "TURBOGAP_DUMP_RADIAL", dump_env, dump_len )
-  if( dump_len > 0 )then
+  if( dump_radial_on() )then
     allocate( rad_exp_dump(1:n_max, 1:n_atom_pairs) )
     allocate( rad_exp_der_dump(1:n_max, 1:n_atom_pairs) )
     call cpy_dtoh(radial_exp_coeff_d, c_loc(rad_exp_dump), st_rad_exp_coeff_der_double, gpu_stream)
