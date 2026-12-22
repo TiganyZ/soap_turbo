@@ -1781,15 +1781,20 @@ module soap_turbo_desc
 
     complex(dp), pointer, contiguous :: cnk(:,:,:), A(:,:), A_r(:,:), A_a(:,:), A_p(:,:)
     real(dp), pointer, contiguous :: r(:,:), rd(:,:)
-    complex(dp), allocatable :: H(:,:)
+    real(dp), allocatable :: Hr(:,:), Hi(:,:), acc(:,:)
     real(dp), allocatable :: Gp(:), Gu(:), Y(:,:,:)
-    integer, allocatable :: k_first(:)
-    real(dp) :: fourpi, sq2, base, w, x, qg, inv, hr, hi
-    real(dp) :: sd, sr, sa, so, f_rad, f_azi, f_pol
+    integer, allocatable :: k_first(:), nlist(:,:,:), ncnt(:,:)
+    logical, allocatable :: gu_nz(:), nz(:,:,:), col_dense(:,:)
+    real(dp) :: fourpi, sq2, base, x, qg, inv
+    real(dp) :: ar, ai, br, bi, cr, ci, er, ei, f_rad, f_azi, f_pol
     real(dp) :: sin_t, cos_t, sin_f, cos_f, inv_r
-    complex(dp) :: hsum
     integer :: i, j, k, k2, k3, kb, l, m, n, np, counter, n_max, k_max, l_max, n_soap, n_pairs
+    integer :: n_lo, n_hi, n0, t, q
     integer(i64) :: nb_pair
+!   Pair loop block: nb radial indices whose four sums stay in registers
+!   over the whole k loop
+    integer, parameter :: nb = 8
+    real(dp) :: a1(nb), a2(nb), a3(nb), a4(nb)
 
     if( .not. ct_ready )then
       write(*,*) "ERROR: soap_contract needs get_soap called with contract = .true. first"
@@ -1820,13 +1825,54 @@ module soap_turbo_desc
       k2 = k2 + ct_n_neigh(i)
     end do
 
+!   Structural zeros of Y: an element can be nonzero only where the compression
+!   writes Gu and the component is not skipped. For each (np,l), nlist holds the
+!   n with Y(n,np,l) possibly nonzero, in ascending n; col_dense marks the
+!   columns where the full n loop is cheaper
+    allocate( gu_nz(1:max(ct_n_soap_unc, n_max*(n_max+1)/2*(l_max+1))), nz(1:n_max, 1:n_max, 0:l_max), &
+              nlist(1:n_max, 1:n_max, 0:l_max), ncnt(1:n_max, 0:l_max), col_dense(1:n_max, 0:l_max) )
+    if( ct_compress )then
+      gu_nz = .false.
+      gu_nz(ct_P_j(1:ct_P_nonzero)) = .true.
+    else
+      gu_nz = .true.
+    end if
+    nz = .false.
+    counter = 0
+    do n = 1, n_max
+      do np = n, n_max
+        do l = 0, l_max
+          counter = counter + 1
+          if( gu_nz(counter) .and. .not. ct_skip(counter) )then
+            nz(n, np, l) = .true.
+            nz(np, n, l) = .true.
+          end if
+        end do
+      end do
+    end do
+    ncnt = 0
+    do l = 0, l_max
+      do np = 1, n_max
+        do n = 1, n_max
+          if( nz(n, np, l) )then
+            ncnt(np, l) = ncnt(np, l) + 1
+            nlist(ncnt(np, l), np, l) = n
+          end if
+        end do
+        col_dense(np, l) = ( ncnt(np, l) > n_max/2 )
+      end do
+    end do
+    deallocate( gu_nz, nz )
+
 !$omp parallel default(none) &
 !$omp shared(soap, G, sgn, pair, cnk, A, A_r, A_a, A_p, r, rd, k_first, n_max, k_max, l_max, n_soap, &
 !$omp        fourpi, sq2, ct_n_sites, ct_n_neigh, ct_sqrt_dot_p, ct_compress, ct_P_nonzero, ct_P_i, ct_P_j, &
-!$omp        ct_P_el, ct_skip, ct_n_soap_unc, ct_rjs, ct_thetas, ct_phis) &
-!$omp private(i, j, k, k2, k3, kb, l, m, n, np, counter, base, w, x, qg, inv, hr, hi, hsum, sd, sr, sa, so, &
-!$omp         f_rad, f_azi, f_pol, sin_t, cos_t, sin_f, cos_f, inv_r, Gp, Gu, Y, H)
-    allocate( Gp(1:n_soap), Gu(1:ct_n_soap_unc), Y(1:n_max, 1:n_max, 0:l_max), H(1:k_max, 1:n_max) )
+!$omp        ct_P_el, ct_skip, ct_n_soap_unc, ct_rjs, ct_thetas, ct_phis, nlist, ncnt, col_dense) &
+!$omp private(i, j, k, k2, k3, kb, l, m, n, np, q, counter, base, x, qg, inv, ar, ai, br, bi, &
+!$omp         cr, ci, er, ei, n_lo, n_hi, f_rad, f_azi, f_pol, sin_t, cos_t, sin_f, cos_f, inv_r, &
+!$omp         n0, t, a1, a2, a3, a4, Gp, Gu, Y, Hr, Hi, acc)
+    allocate( Gp(1:n_soap), Gu(1:ct_n_soap_unc), Y(1:n_max, 1:n_max, 0:l_max), &
+              Hr(1:n_max, 1:k_max), Hi(1:n_max, 1:k_max), acc(1:n_max, 1:4) )
 !$omp do schedule(dynamic, 16)
     do i = 1, ct_n_sites
 !     ---- back through the normalisation and the compression
@@ -1867,21 +1913,41 @@ module soap_turbo_desc
         end do
       end do
 
-!     ---- H(k,n) = w(m) sum_np Y(n,np,l) cnk(k,np)
-      do n = 1, n_max
+!     ---- H(k,n) = w(m) sum_np Y(n,np,l) cnk(k,np), as Hr(n,k) + i Hi(n,k) for
+!     the pair loop's n-inner order; np outermost, each element in np order.
+!     Sparse columns skip the n where Y is zero: +-0 added to a +0 sum.
+      Hr = 0.d0
+      Hi = 0.d0
+      do np = 1, n_max
         do l = 0, l_max
           kb = 1 + l*(l+1)/2
-          do m = 0, l
-            k = kb + m
-            hsum = (0.d0, 0.d0)
-            do np = 1, n_max
-              hsum = hsum + Y(n, np, l)*cnk(k, np, i)
+          if( col_dense(np, l) )then
+            do k = kb, kb + l
+              cr = dble(cnk(k, np, i))
+              ci = aimag(cnk(k, np, i))
+!$omp simd
+              do n = 1, n_max
+                Hr(n, k) = Hr(n, k) + Y(n, np, l)*cr
+                Hi(n, k) = Hi(n, k) + Y(n, np, l)*ci
+              end do
             end do
-            w = 2.d0
-            if( m == 0 ) w = 1.d0
-            H(k, n) = w*hsum
-          end do
+          else
+            do k = kb, kb + l
+              cr = dble(cnk(k, np, i))
+              ci = aimag(cnk(k, np, i))
+              do q = 1, ncnt(np, l)
+                n = nlist(q, np, l)
+                Hr(n, k) = Hr(n, k) + Y(n, np, l)*cr
+                Hi(n, k) = Hi(n, k) + Y(n, np, l)*ci
+              end do
+            end do
+          end if
         end do
+      end do
+      do l = 1, l_max
+        kb = 1 + l*(l+1)/2
+        Hr(1:n_max, kb+1:kb+l) = 2.d0*Hr(1:n_max, kb+1:kb+l)
+        Hi(1:n_max, kb+1:kb+l) = 2.d0*Hi(1:n_max, kb+1:kb+l)
       end do
 
 !     ---- each pair against H, then to Cartesian; the central pair is minus
@@ -1894,22 +1960,80 @@ module soap_turbo_desc
         f_rad = 0.d0
         f_azi = 0.d0
         f_pol = 0.d0
+!       Outside the neighbour's species block (a contiguous range of n) r and
+!       rd are zero: nothing to add
+        n_lo = n_max + 1
+        n_hi = 0
         do n = 1, n_max
-          sd = 0.d0
-          sr = 0.d0
-          sa = 0.d0
-          so = 0.d0
+          if( r(n, k2) /= 0.d0 .or. rd(n, k2) /= 0.d0 )then
+            n_lo = min(n_lo, n)
+            n_hi = n
+          end if
+        end do
+!       k outer, n inner in blocks of nb held in registers across k; each
+!       accumulator still sums in k order. The generic loop takes the rest.
+        n0 = n_lo
+        do while( n0 + nb - 1 <= n_hi )
+          a1 = 0.d0
+          a2 = 0.d0
+          a3 = 0.d0
+          a4 = 0.d0
           do k = 1, k_max
-            hr = dble(H(k, n))
-            hi = aimag(H(k, n))
-            sd = sd + dble(A  (k, k2))*hr + aimag(A  (k, k2))*hi
-            sr = sr + dble(A_r(k, k2))*hr + aimag(A_r(k, k2))*hi
-            sa = sa + dble(A_a(k, k2))*hr + aimag(A_a(k, k2))*hi
-            so = so + dble(A_p(k, k2))*hr + aimag(A_p(k, k2))*hi
+            ar = dble(A  (k, k2))
+            ai = aimag(A  (k, k2))
+            br = dble(A_r(k, k2))
+            bi = aimag(A_r(k, k2))
+            cr = dble(A_a(k, k2))
+            ci = aimag(A_a(k, k2))
+            er = dble(A_p(k, k2))
+            ei = aimag(A_p(k, k2))
+!           Real parts, then imaginary: one loop with both spills the sums.
+!$omp simd
+            do t = 1, nb
+              a1(t) = a1(t) + ar*Hr(n0+t-1, k)
+              a2(t) = a2(t) + br*Hr(n0+t-1, k)
+              a3(t) = a3(t) + cr*Hr(n0+t-1, k)
+              a4(t) = a4(t) + er*Hr(n0+t-1, k)
+            end do
+!$omp simd
+            do t = 1, nb
+              a1(t) = a1(t) + ai*Hi(n0+t-1, k)
+              a2(t) = a2(t) + bi*Hi(n0+t-1, k)
+              a3(t) = a3(t) + ci*Hi(n0+t-1, k)
+              a4(t) = a4(t) + ei*Hi(n0+t-1, k)
+            end do
           end do
-          f_rad = f_rad + rd(n, k2)*sd + r(n, k2)*sr
-          f_azi = f_azi + r(n, k2)*sa
-          f_pol = f_pol + r(n, k2)*so
+          acc(n0:n0+nb-1, 1) = a1
+          acc(n0:n0+nb-1, 2) = a2
+          acc(n0:n0+nb-1, 3) = a3
+          acc(n0:n0+nb-1, 4) = a4
+          n0 = n0 + nb
+        end do
+        if( n0 <= n_hi )then
+          acc(n0:n_hi, 1:4) = 0.d0
+          do k = 1, k_max
+            ar = dble(A  (k, k2))
+            ai = aimag(A  (k, k2))
+            br = dble(A_r(k, k2))
+            bi = aimag(A_r(k, k2))
+            cr = dble(A_a(k, k2))
+            ci = aimag(A_a(k, k2))
+            er = dble(A_p(k, k2))
+            ei = aimag(A_p(k, k2))
+!$omp simd
+            do n = n0, n_hi
+              acc(n, 1) = acc(n, 1) + ar*Hr(n, k) + ai*Hi(n, k)
+              acc(n, 2) = acc(n, 2) + br*Hr(n, k) + bi*Hi(n, k)
+              acc(n, 3) = acc(n, 3) + cr*Hr(n, k) + ci*Hi(n, k)
+              acc(n, 4) = acc(n, 4) + er*Hr(n, k) + ei*Hi(n, k)
+            end do
+          end do
+        end if
+        do n = n_lo, n_hi
+          if( r(n, k2) == 0.d0 .and. rd(n, k2) == 0.d0 ) cycle
+          f_rad = f_rad + rd(n, k2)*acc(n, 1) + r(n, k2)*acc(n, 2)
+          f_azi = f_azi + r(n, k2)*acc(n, 3)
+          f_pol = f_pol + r(n, k2)*acc(n, 4)
         end do
         f_rad = fourpi*f_rad
         f_azi = fourpi*f_azi
@@ -1926,10 +2050,10 @@ module soap_turbo_desc
       end do
     end do
 !$omp end do
-    deallocate( Gp, Gu, Y, H )
+    deallocate( Gp, Gu, Y, Hr, Hi, acc )
 !$omp end parallel
 
-    deallocate( k_first )
+    deallocate( k_first, nlist, ncnt, col_dense )
 
   end subroutine soap_contract
 !**************************************************************************
