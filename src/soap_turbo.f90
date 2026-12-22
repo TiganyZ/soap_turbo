@@ -104,6 +104,10 @@ module soap_turbo_desc
   integer,  allocatable, save, private :: ct_n_neigh(:), ct_P_i(:), ct_P_j(:)
   logical,  allocatable, save, private :: ct_skip(:)
 
+! Added to each product in cnk_add_pairs. Not a parameter, so the product is
+! fused with it rather than with the cnk sum: the bits of the complex loop.
+  real(dp), public, save :: cnk_opaque_zero = 0.d0
+
   contains
 
 !**************************************************************************
@@ -136,12 +140,53 @@ module soap_turbo_desc
 !**************************************************************************
 
 !**************************************************************************
+! cnk(:, n) += 4 pi rad(n, j) ang(:, j) over one site's pairs, on real views
+! (nk2 = 2*k_max): four pairs per pass over a column, zero rad skipped, each
+! element summed in j order. z is cnk_opaque_zero.
+  subroutine cnk_add_pairs(nk2, n_max, n_pairs, fourpi, rad, ang, c, z)
+    implicit none
+    integer, intent(in) :: nk2, n_max, n_pairs
+    real(dp), intent(in) :: fourpi, z, rad(n_max, n_pairs), ang(nk2, n_pairs)
+    real(dp), intent(inout) :: c(nk2, n_max)
+    real(dp) :: f1, f2, f3, f4
+    integer :: jl(n_pairs), nj, j, n, k, p, j1, j2, j3, j4
+    do n = 1, n_max
+      nj = 0
+      do j = 1, n_pairs
+        if( rad(n, j) /= 0.d0 )then
+          nj = nj + 1
+          jl(nj) = j
+        end if
+      end do
+      do p = 1, nj - 3, 4
+        j1 = jl(p); j2 = jl(p+1); j3 = jl(p+2); j4 = jl(p+3)
+        f1 = fourpi*rad(n, j1); f2 = fourpi*rad(n, j2); f3 = fourpi*rad(n, j3); f4 = fourpi*rad(n, j4)
+        do k = 1, nk2
+          c(k, n) = (((c(k, n) + (f1*ang(k, j1) + z)) + (f2*ang(k, j2) + z)) &
+                    + (f3*ang(k, j3) + z)) + (f4*ang(k, j4) + z)
+        end do
+      end do
+      do p = nj - mod(nj, 4) + 1, nj
+        j1 = jl(p)
+        f1 = fourpi*rad(n, j1)
+        do k = 1, nk2
+          c(k, n) = c(k, n) + (f1*ang(k, j1) + z)
+        end do
+      end do
+    end do
+  return
+  end subroutine
+!**************************************************************************
+
+!**************************************************************************
   subroutine get_soap(n_sites, n_neigh, n_species, species, species_multiplicity, n_atom_pairs, mask, rjs, &
                       thetas, phis, alpha_max, l_max, rcut_hard, rcut_soft, nf, global_scaling, atom_sigma_r, &
                       atom_sigma_r_scaling, atom_sigma_t, atom_sigma_t_scaling, &
                       amplitude_scaling, radial_enhancement, central_weight, basis, scaling_mode, do_timing, &
                       do_derivatives, compress_soap, compress_P_nonzero, compress_P_i, compress_P_j, &
                       compress_P_el, soap, soap_cart_der, contract)
+
+  use, intrinsic :: iso_c_binding, only: c_loc, c_f_pointer
 
   implicit none
 
@@ -173,6 +218,8 @@ module soap_turbo_desc
 !-------------------
 ! Internal variables
   complex(dp), pointer, contiguous :: angular_exp_coeff(:,:), cnk(:,:,:)
+! Real views (re, im interleaved) of the same memory, for cnk_add_pairs
+  real(dp), pointer, contiguous :: ang_re(:,:), cnk_re(:,:,:)
   complex(dp), pointer, contiguous :: angular_exp_coeff_rad_der(:,:), angular_exp_coeff_azi_der(:,:)
   complex(dp), pointer, contiguous :: angular_exp_coeff_pol_der(:,:)
   complex(dp), allocatable :: eimphi(:), prefm(:), eimphi_rad_der(:)
@@ -186,7 +233,7 @@ module soap_turbo_desc
   logical :: do_hessian, do_contract
   real(dp), allocatable :: preflm(:), plm_array(:), prefl(:), fact_array(:), prefl_rad_der(:)
   real(dp), allocatable :: this_soap(:)
-  real(dp) :: amplitude, multiplicity, pi, rcut_max, fourpi_rad
+  real(dp) :: amplitude, multiplicity, pi, rcut_max
 ! Real and imaginary parts held explicitly, so that the SOAP contractions below
 ! can be written as the dot products they are instead of as complex products
 ! whose imaginary half is then thrown away.
@@ -407,6 +454,8 @@ module soap_turbo_desc
   radial_exp_coeff (1:n_max, 1:n_atom_pairs)          => wr_rad(1:int(n_max,i64)*nb_pair)
   angular_exp_coeff(1:k_max, 1:n_atom_pairs)          => wc_ang(1:int(k_max,i64)*nb_pair)
   cnk              (1:k_max, 1:n_max, 1:n_sites)      => wc_cnk(1:int(k_max,i64)*int(n_max,i64)*int(n_sites,i64))
+  call c_f_pointer( c_loc(wc_ang), ang_re, [2*k_max, n_atom_pairs] )
+  call c_f_pointer( c_loc(wc_cnk), cnk_re, [2*k_max, n_max, n_sites] )
   cnk = 0.d0
 ! Handle SOAP compression here
   allocate( skip_soap_component_flattened(1:n_soap_uncompressed) )
@@ -498,7 +547,9 @@ module soap_turbo_desc
                                                           radial_exp_coeff(i_beg(i):i_end(i), :), &
                                                           radial_exp_coeff_der(i_beg(i):i_end(i), :), &
                                                           radial_exp_coeff_der2(i_beg(i):i_end(i), :) )
-        radial_exp_coeff_der2(i_beg(i):i_end(i), :) = radial_exp_coeff_der2(i_beg(i):i_end(i), :) * global_scaling(i)
+        if( global_scaling(i) /= 1.d0 )then
+          radial_exp_coeff_der2(i_beg(i):i_end(i), :) = radial_exp_coeff_der2(i_beg(i):i_end(i), :) * global_scaling(i)
+        end if
       else
         call get_radial_expansion_coefficients_poly3gauss(n_sites, n_neigh, rjs, alpha_max(i), rcut_soft(i), &
                                                           rcut_hard(i), atom_sigma_r(i), atom_sigma_r_scaling(i), &
@@ -507,8 +558,10 @@ module soap_turbo_desc
                                                           radial_exp_coeff(i_beg(i):i_end(i), :), &
                                                           radial_exp_coeff_der(i_beg(i):i_end(i), :) )
       end if
-      radial_exp_coeff(i_beg(i):i_end(i), :) = radial_exp_coeff(i_beg(i):i_end(i), :) * global_scaling(i)
-      radial_exp_coeff_der(i_beg(i):i_end(i), :) = radial_exp_coeff_der(i_beg(i):i_end(i), :) * global_scaling(i)
+      if( global_scaling(i) /= 1.d0 )then
+        radial_exp_coeff(i_beg(i):i_end(i), :) = radial_exp_coeff(i_beg(i):i_end(i), :) * global_scaling(i)
+        radial_exp_coeff_der(i_beg(i):i_end(i), :) = radial_exp_coeff_der(i_beg(i):i_end(i), :) * global_scaling(i)
+      end if
     else if( basis == "poly3" )then
       if( do_hessian )then
         call get_radial_expansion_coefficients_poly3(n_sites, n_neigh, rjs, alpha_max(i), rcut_soft(i), &
@@ -519,7 +572,9 @@ module soap_turbo_desc
                                                      radial_exp_coeff(i_beg(i):i_end(i), :), &
                                                      radial_exp_coeff_der(i_beg(i):i_end(i), :), &
                                                      radial_exp_coeff_der2(i_beg(i):i_end(i), :) )
-        radial_exp_coeff_der2(i_beg(i):i_end(i), :) = radial_exp_coeff_der2(i_beg(i):i_end(i), :) * global_scaling(i)
+        if( global_scaling(i) /= 1.d0 )then
+          radial_exp_coeff_der2(i_beg(i):i_end(i), :) = radial_exp_coeff_der2(i_beg(i):i_end(i), :) * global_scaling(i)
+        end if
       else
         call get_radial_expansion_coefficients_poly3(n_sites, n_neigh, rjs, alpha_max(i), rcut_soft(i), &
                                                      rcut_hard(i), atom_sigma_r(i), atom_sigma_r_scaling(i), &
@@ -529,8 +584,10 @@ module soap_turbo_desc
                                                      radial_exp_coeff(i_beg(i):i_end(i), :), &
                                                      radial_exp_coeff_der(i_beg(i):i_end(i), :) )
       end if
-      radial_exp_coeff(i_beg(i):i_end(i), :) = radial_exp_coeff(i_beg(i):i_end(i), :) * global_scaling(i)
-      radial_exp_coeff_der(i_beg(i):i_end(i), :) = radial_exp_coeff_der(i_beg(i):i_end(i), :) * global_scaling(i)
+      if( global_scaling(i) /= 1.d0 )then
+        radial_exp_coeff(i_beg(i):i_end(i), :) = radial_exp_coeff(i_beg(i):i_end(i), :) * global_scaling(i)
+        radial_exp_coeff_der(i_beg(i):i_end(i), :) = radial_exp_coeff_der(i_beg(i):i_end(i), :) * global_scaling(i)
+      end if
     else if( basis == "poly3operator" )then
       call get_radial_expansion_coefficients_poly3operator(n_sites, n_neigh, rjs, alpha_max(i), rcut_soft(i), &
                                                            rcut_hard(i), atom_sigma_r(i), atom_sigma_r_scaling(i), &
@@ -538,8 +595,10 @@ module soap_turbo_desc
                                                            scaling_mode, mask(:,i), radial_enhancement, do_derivatives, &
                                                            .true.,  central_weight(i), radial_exp_coeff(i_beg(i):i_end(i), :), &
                                                            radial_exp_coeff_der(i_beg(i):i_end(i), :))
-      radial_exp_coeff(i_beg(i):i_end(i), :) = radial_exp_coeff(i_beg(i):i_end(i), :) * global_scaling(i)
-      radial_exp_coeff_der(i_beg(i):i_end(i), :) = radial_exp_coeff_der(i_beg(i):i_end(i), :) * global_scaling(i)
+      if( global_scaling(i) /= 1.d0 )then
+        radial_exp_coeff(i_beg(i):i_end(i), :) = radial_exp_coeff(i_beg(i):i_end(i), :) * global_scaling(i)
+        radial_exp_coeff_der(i_beg(i):i_end(i), :) = radial_exp_coeff_der(i_beg(i):i_end(i), :) * global_scaling(i)
+      end if
     end if
   end do
 
@@ -624,25 +683,16 @@ module soap_turbo_desc
     k2 = k2 + n_neigh(i)
   end do
 !$omp parallel do default(none) schedule(dynamic, 16) &
-!$omp shared(n_sites, n_neigh, k_first, n_max, k_max, pi, radial_exp_coeff, angular_exp_coeff, cnk, &
-!$omp        species_multiplicity, species, basis, central_weight, radial_enhancement, atom_sigma_r, &
-!$omp        rcut_hard, atom_sigma_t, i_beg, i_end, W, S) &
-!$omp private(i, j, k, k2, n, fourpi_rad, amplitude)
+!$omp shared(n_sites, n_neigh, k_first, n_max, k_max, pi, radial_exp_coeff, ang_re, cnk_re, cnk, &
+!$omp        cnk_opaque_zero, species_multiplicity, species, basis, central_weight, radial_enhancement, &
+!$omp        atom_sigma_r, rcut_hard, atom_sigma_t, i_beg, i_end, W, S) &
+!$omp private(i, j, k, amplitude)
   do i = 1, n_sites
-    k2 = k_first(i)
-    do j = 1, n_neigh(i)
-      k2 = k2 + 1
-!     The l and m loops that used to be here just enumerate k = 1, k_max in
-!     order, since k = 1 + l*(l+1)/2 + m. Walking k directly makes the inner
-!     loop contiguous in both cnk and angular_exp_coeff.
-      do n = 1, n_max
-!       It is messy with the prefactor in spherical harmonics but we need to be sure because of the central atom below
-        fourpi_rad = 4.d0*pi * radial_exp_coeff(n, k2)
-        do k = 1, k_max
-          cnk(k, n, i) = cnk(k, n, i) + fourpi_rad * angular_exp_coeff(k, k2)
-        end do
-      end do
-    end do
+!   It is messy with the prefactor in spherical harmonics but we need to be sure because of the central atom below
+    if( n_neigh(i) > 0 ) call cnk_add_pairs(2*k_max, n_max, n_neigh(i), 4.d0*pi, &
+                                            radial_exp_coeff(:, k_first(i)+1:k_first(i)+n_neigh(i)), &
+                                            ang_re(:, k_first(i)+1:k_first(i)+n_neigh(i)), &
+                                            cnk_re(:, :, i), cnk_opaque_zero)
     do k = 1, species_multiplicity(i)
       j = species(k, i)
       if( basis == "poly3gauss" .and. central_weight(j) /= 0.d0 )then
