@@ -325,34 +325,35 @@ module soap_turbo_radial
       stop
     end if
 
-!$omp parallel do default(shared) schedule(static) private(k)
-    do k = 1, size(exp_coeff, 2)
-      exp_coeff(:, k) = 0.d0
-    end do
-!$omp end parallel do
-    if( do_derivatives )then
-!$omp parallel do default(shared) schedule(static) private(k)
-      do k = 1, size(exp_coeff_der, 2)
-        exp_coeff_der(:, k) = 0.d0
-      end do
-!$omp end parallel do
-    end if
     if( do_der2 ) exp_coeff_der2 = 0.d0
 
+!   radial_expansion_range writes each selected pair's whole column: only the
+!   other columns are cleared.
     allocate( pair_k(1:size(rjs_in)), pair_central(1:size(rjs_in)) )
     n_pairs = 0
     k = 0
     do i = 1, n_sites
       do j = 1, n_neigh(i)
         k = k + 1
-        if( j == 1 .and. .not. do_central ) cycle
-        if( rjs_in(k) >= rcut_hard_in ) cycle
-        if( .not. mask(k) ) cycle
+        if( (j == 1 .and. .not. do_central) .or. rjs_in(k) >= rcut_hard_in &
+            .or. .not. mask(k) )then
+          exp_coeff(:, k) = 0.d0
+          if( do_derivatives ) exp_coeff_der(:, k) = 0.d0
+          cycle
+        end if
         n_pairs = n_pairs + 1
         pair_k(n_pairs)       = k
         pair_central(n_pairs) = ( j == 1 )
       end do
     end do
+    do i = k+1, size(exp_coeff, 2)
+      exp_coeff(:, i) = 0.d0
+    end do
+    if( do_derivatives )then
+      do i = k+1, size(exp_coeff_der, 2)
+        exp_coeff_der(:, i) = 0.d0
+      end do
+    end if
 
 !   Each chunk writes only its own pairs' columns, and each call has its own
 !   block buffers.
@@ -382,6 +383,47 @@ module soap_turbo_radial
     deallocate( pair_k, pair_central )
 
   end subroutine radial_expansion_kernel
+!**************************************************************************
+
+
+
+!**************************************************************************
+!
+! Y(n,b) = sum_m Wl(n,m) X(b,m) for a block of nb pairs, eight rows of Y at a
+! time in registers, each summed in m order.
+!
+  subroutine radial_w_apply(nb, na, ld, Wl, X, Y)
+    implicit none
+
+    integer, intent(in) :: nb, na, ld
+    real(dp), intent(in) :: Wl(na, na), X(ld, na)
+    real(dp), intent(out) :: Y(na, nb)
+
+    real(dp) :: a(8), x1, s
+    integer :: b, m, n, n0
+
+    do n0 = 0, na-8, 8
+      do b = 1, nb
+        x1 = X(b,1)
+        a(1:8) = Wl(n0+1:n0+8, 1)*x1
+        do m = 2, na
+          x1 = X(b,m)
+          a(1:8) = a(1:8) + Wl(n0+1:n0+8, m)*x1
+        end do
+        Y(n0+1:n0+8, b) = a(1:8)
+      end do
+    end do
+    do n = (na/8)*8 + 1, na
+      do b = 1, nb
+        s = Wl(n,1)*X(b,1)
+        do m = 2, na
+          s = s + Wl(n,m)*X(b,m)
+        end do
+        Y(n,b) = s
+      end do
+    end do
+
+  end subroutine radial_w_apply
 !**************************************************************************
 
 
@@ -419,13 +461,13 @@ module soap_turbo_radial
     real(dp) :: pol(BLK, alpha_max+4)
     real(dp) :: DT(BLK, alpha_max), dtot(BLK, alpha_max)
     real(dp) :: D2T(BLK, alpha_max), d2tot(BLK, alpha_max)
-    real(dp) :: outv(BLK, alpha_max), outd(BLK, alpha_max), outh(BLK, alpha_max)
+    real(dp) :: yv(alpha_max, BLK), yd(alpha_max, BLK), yh(alpha_max, BLK)
     real(dp) :: Nv(-3:alpha_max+4), ra(-1:alpha_max+4), rb(-1:alpha_max+4), rc(-1:alpha_max+4)
     real(dp) :: R1(alpha_max), R2(alpha_max), R3(alpha_max), R4(alpha_max)
     real(dp) :: Wl(alpha_max, alpha_max)
 
     real(dp) :: rj(BLK), sig(BLK), s2(BLK), isig(BLK), is2(BLK), is3(BLK)
-    real(dp) :: amp(BLK), ampd(BLK), ampd2(BLK), acc(BLK), es(BLK), e0(BLK)
+    real(dp) :: amp(BLK), ampd(BLK), ampd2(BLK), es(BLK), e0(BLK)
     real(dp) :: C1(BLK), C2(BLK), den(BLK), rcp(BLK)
     real(dp) :: pref(BLK), dpref(BLK), rjf(BLK), sgf(BLK), isgf(BLK), sf2(BLK), isf2(BLK)
     real(dp) :: iD(BLK), sqiD(BLK), drjf(BLK), dsgf(BLK)
@@ -549,7 +591,7 @@ module soap_turbo_radial
 !   alpha recursion is sequential in alpha but vector over the block.
     subroutine process_block()
       integer :: b, n, m, kk
-      real(dp) :: f, g, h, hp, hpp, wnm, ss2, iss, siss, ex2, aa
+      real(dp) :: f, g, h, hp, hpp, ss2, iss, siss, ex2, aa
       real(dp) :: is4, is5, is6, k0, k1, k2, k3, k4
       real(dp) :: M0, M1, M2, M3, M4, pp, sc0, ge
       logical  :: gm
@@ -612,6 +654,20 @@ module soap_turbo_radial
           ampd(b)  = merge( 0.d0, hp*isig(b) - atom_sigma_scaling*isig(b)*g, h <= 1.d-10 )
           ampd2(b) = merge( 0.d0, hpp*isig(b) - 2.d0*atom_sigma_scaling*hp*is2(b) &
                                   + 2.d0*atom_sigma_scaling*atom_sigma_scaling*h*is3(b), &
+                            h <= 1.d-10 )
+        end do
+      else if( amplitude_scaling == 2.d0 )then
+!       The general branch with s = 2 written out: h**2.0 is a pow call per use.
+        do b = 1, nb
+          h        = 1.d0 + 2.d0*rj(b)**3 - 3.d0*rj(b)**2
+          hp       = 6.d0*rj(b)**2 - 6.d0*rj(b)
+          hpp      = 12.d0*rj(b) - 6.d0
+          g        = isig(b)*(h*h)
+          amp(b)   = merge( 0.d0, g, h <= 1.d-10 )
+          ampd(b)  = merge( 0.d0, 2.d0*h*hp*isig(b) - atom_sigma_scaling*isig(b)*g, h <= 1.d-10 )
+          ampd2(b) = merge( 0.d0, ( 2.d0*hp*hp + 2.d0*h*hpp )*isig(b) &
+                                  - 2.d0*atom_sigma_scaling*2.d0*h*hp*is2(b) &
+                                  + 2.d0*atom_sigma_scaling*atom_sigma_scaling*(h*h)*is3(b), &
                             h <= 1.d-10 )
         end do
       else
@@ -874,35 +930,41 @@ module soap_turbo_radial
 !     same dG/drj and d2G/drj2 as above.
       if( with_gauss )then
         do b = 1, nb
-          ss2  = sigma_sq0 + s2(b)
-          iss  = 1.d0/ss2
-          siss = dsqrt(iss)
 !         beyond 4 sigma the original drops the overlap; zeroing the surface
 !         term as well keeps every moment, hence every derivative, zero too
           gm   = ( rj(b) < 4.d0*(atom_sigma + sig(b)) )
-          ge   = merge( N_gauss*e0(b), 0.d0, gm )
-          M0   = merge( dexp( -0.5d0*rj(b)**2*iss ) * sqpi2 * sig(b)*atom_sigma*siss &
-                        * ( 1.d0 + derf( atom_sigma*isig(b)*rj(b)*isq2*siss ) ) * N_gauss, &
-                        0.d0, gm )
-          pol(b,alpha_max) = M0
-          if( do_derivatives )then
-            sc0 = sigma_sq0*s2(b)*iss
-            pp  = s2(b)*rj(b)*iss
-!           e0 is exp(-rj^2/(2 sigma^2)), which is what phi(0)*G(0) needs
-            M1 = sc0*ge - pp*M0
-            M2 = sc0*ge*(-rj(b)) - pp*M1 + sc0*M0
-            DT(b,alpha_max) = M1*is2(b) + atom_sigma_scaling*M2*is3(b)
-            if( do_der2 )then
-              M3  = sc0*ge*rj(b)**2 - pp*M2 + 2.d0*sc0*M1
-              M4  = sc0*ge*(-rj(b)**3) - pp*M3 + 3.d0*sc0*M2
-              is4 = is2(b)*is2(b)
-              is5 = is4*isig(b)
-              is6 = is4*is2(b)
-              D2T(b,alpha_max) = -M0*is2(b) - 4.d0*atom_sigma_scaling*M1*is3(b) &
-                   + ( 1.d0 - 3.d0*atom_sigma_scaling*atom_sigma_scaling )*M2*is4 &
-                   + 2.d0*atom_sigma_scaling*M3*is5 &
-                   + atom_sigma_scaling*atom_sigma_scaling*M4*is6
+          if( gm )then
+            ss2  = sigma_sq0 + s2(b)
+            iss  = 1.d0/ss2
+            siss = dsqrt(iss)
+            ge   = N_gauss*e0(b)
+            M0   = dexp( -0.5d0*rj(b)**2*iss ) * sqpi2 * sig(b)*atom_sigma*siss &
+                   * ( 1.d0 + derf( atom_sigma*isig(b)*rj(b)*isq2*siss ) ) * N_gauss
+            pol(b,alpha_max) = M0
+            if( do_derivatives )then
+              sc0 = sigma_sq0*s2(b)*iss
+              pp  = s2(b)*rj(b)*iss
+!             e0 is exp(-rj^2/(2 sigma^2)), which is what phi(0)*G(0) needs
+              M1 = sc0*ge - pp*M0
+              M2 = sc0*ge*(-rj(b)) - pp*M1 + sc0*M0
+              DT(b,alpha_max) = M1*is2(b) + atom_sigma_scaling*M2*is3(b)
+              if( do_der2 )then
+                M3  = sc0*ge*rj(b)**2 - pp*M2 + 2.d0*sc0*M1
+                M4  = sc0*ge*(-rj(b)**3) - pp*M3 + 3.d0*sc0*M2
+                is4 = is2(b)*is2(b)
+                is5 = is4*isig(b)
+                is6 = is4*is2(b)
+                D2T(b,alpha_max) = -M0*is2(b) - 4.d0*atom_sigma_scaling*M1*is3(b) &
+                     + ( 1.d0 - 3.d0*atom_sigma_scaling*atom_sigma_scaling )*M2*is4 &
+                     + 2.d0*atom_sigma_scaling*M3*is5 &
+                     + atom_sigma_scaling*atom_sigma_scaling*M4*is6
+              end if
             end if
+          else
+!           every moment is exactly zero here, so are the derivatives
+            pol(b,alpha_max) = 0.d0
+            if( do_derivatives ) DT(b,alpha_max) = 0.d0
+            if( do_der2 ) D2T(b,alpha_max) = 0.d0
           end if
         end do
       end if
@@ -921,72 +983,24 @@ module soap_turbo_radial
             end do
           end do
         end if
-        do n = 1, alpha_max
-          wnm = Wl(n,1)
-          do b = 1, nb
-            acc(b) = wnm*dtot(b,1)
-          end do
-          do m = 2, alpha_max
-            wnm = Wl(n,m)
-            do b = 1, nb
-              acc(b) = acc(b) + wnm*dtot(b,m)
-            end do
-          end do
-!         The original applied the 1/sqrt(rcut_hard) from the change of variable
-!         in a separate sweep over the whole array afterwards; folding it in
-!         here saves a read-modify-write pass over alpha_max*n_atom_pairs
-!         doubles.
-          do b = 1, nb
-            outd(b,n) = acc(b)*inv_sqrt_rcut
-          end do
-        end do
-        if( do_der2 )then
-          do n = 1, alpha_max
-            wnm = Wl(n,1)
-            do b = 1, nb
-              acc(b) = wnm*d2tot(b,1)
-            end do
-            do m = 2, alpha_max
-              wnm = Wl(n,m)
-              do b = 1, nb
-                acc(b) = acc(b) + wnm*d2tot(b,m)
-              end do
-            end do
-            do b = 1, nb
-              outh(b,n) = acc(b)*inv_sqrt_rcut*inv_rcut
-            end do
-          end do
-        end if
+        call radial_w_apply(nb, alpha_max, BLK, Wl, dtot, yd)
+        if( do_der2 ) call radial_w_apply(nb, alpha_max, BLK, Wl, d2tot, yh)
       end if
+      call radial_w_apply(nb, alpha_max, BLK, Wl, pol, yv)
 
-      do n = 1, alpha_max
-        wnm = Wl(n,1)
-        do b = 1, nb
-          acc(b) = wnm*pol(b,1)
-        end do
-        do m = 2, alpha_max
-          wnm = Wl(n,m)
-          do b = 1, nb
-            acc(b) = acc(b) + wnm*pol(b,m)
-          end do
-        end do
-        do b = 1, nb
-          outv(b,n) = amp(b)*acc(b)*sqrt_rcut
-        end do
-      end do
-
-!     exp_coeff(:,k) is one contiguous column per pair
+!     exp_coeff(:,k) is one contiguous column per pair; sqrt_rcut and
+!     inv_sqrt_rcut are the change of variable.
       do b = 1, nb
         kk = idx(b)
         do n = 1, alpha_max
-          exp_coeff(n,kk) = outv(b,n)
+          exp_coeff(n,kk) = amp(b)*yv(n,b)*sqrt_rcut
         end do
       end do
       if( do_derivatives )then
         do b = 1, nb
           kk = idx(b)
           do n = 1, alpha_max
-            exp_coeff_der(n,kk) = outd(b,n)
+            exp_coeff_der(n,kk) = yd(n,b)*inv_sqrt_rcut
           end do
         end do
       end if
@@ -994,7 +1008,7 @@ module soap_turbo_radial
         do b = 1, nb
           kk = idx(b)
           do n = 1, alpha_max
-            exp_coeff_der2(n,kk) = outh(b,n)
+            exp_coeff_der2(n,kk) = yh(n,b)*inv_sqrt_rcut*inv_rcut
           end do
         end do
       end if
