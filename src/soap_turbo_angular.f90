@@ -584,21 +584,18 @@ module soap_turbo_angular
     st_plm_array_global= kmax*n_atom_pairs*sizeof(rcut) !c_double !sizeof(rcut)
     st_eimphi_global = kmax*n_atom_pairs * sizeof(c) !c_double_complex !sizeof(exp_coeff(1,1))
     
-    call gpu_malloc_async(prefl_array_global_d, st_prefl_array_global,gpu_stream) 
-    call gpu_malloc_async(plm_array_global_d, st_plm_array_global,gpu_stream) 
-
+!   Contract mode: gpu_get_exp_coeff_contract forms the Plm and radial factors.
     if( present(rl_d) )then
-       call gpu_get_plm_array_global(plm_array_global_d, n_atom_pairs, kmax, &
-              lmax, trig_d, gpu_stream)
        call gpu_get_exp_coeff_contract(rjs_d, trig_d, &
                                        mask_d, atom_sigma_in_d, atom_sigma_scaling_d, &
                                        rcut, n_atom_pairs, n_species, lmax, kmax, &
-                                       prefl_array_global_d, plm_array_global_d, &
+                                       c_null_ptr, c_null_ptr, &
                                        preflm_d, exp_coeff_d, rl_d, gpu_stream)
-       call gpu_free_async(plm_array_global_d,gpu_stream)
-       call gpu_free_async(prefl_array_global_d,gpu_stream)
        return
     end if
+
+    call gpu_malloc_async(prefl_array_global_d, st_prefl_array_global,gpu_stream)
+    call gpu_malloc_async(plm_array_global_d, st_plm_array_global,gpu_stream)
 
     call gpu_malloc_async(eimphi_global_d, st_eimphi_global,gpu_stream)
 
