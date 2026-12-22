@@ -78,6 +78,10 @@ module soap_turbo_desc
 ! ---------------------------------------------------------------------------
   logical, public, save :: soap_hessian_enabled = .false.
 
+! The pair angles' sines and cosines from the pair vectors, when get_soap has
+! them (xyz); off, from thetas and phis.
+  logical, public, save :: soap_angles_from_vectors = .true.
+
 ! Internal consistency check, off by default. The Hessian rebuilds the angular
 ! coefficient and its Cartesian gradient from scratch (the Q_l^m route, see
 ! get_soap_central_hessian), so the same contraction that produces the second
@@ -103,7 +107,8 @@ module soap_turbo_desc
   logical,  save, private :: ct_ready = .false., ct_compress = .false.
   integer,  save, private :: ct_n_sites = 0, ct_n_pairs = 0, ct_n_max = 0, ct_k_max = 0, ct_l_max = -1
   integer,  save, private :: ct_n_soap = 0, ct_n_soap_unc = 0, ct_P_nonzero = 0
-  real(dp), allocatable, save, private :: ct_sqrt_dot_p(:), ct_rjs(:), ct_thetas(:), ct_phis(:), ct_P_el(:)
+  real(dp), allocatable, save, private :: ct_sqrt_dot_p(:), ct_rjs(:), ct_P_el(:)
+  real(dp), allocatable, save, private :: ct_sin_t(:), ct_cos_t(:), ct_sin_f(:), ct_cos_f(:)
   integer,  allocatable, save, private :: ct_n_neigh(:), ct_P_i(:), ct_P_j(:)
   logical,  allocatable, save, private :: ct_skip(:)
 
@@ -187,7 +192,7 @@ module soap_turbo_desc
                       atom_sigma_r_scaling, atom_sigma_t, atom_sigma_t_scaling, &
                       amplitude_scaling, radial_enhancement, central_weight, basis, scaling_mode, do_timing, &
                       do_derivatives, compress_soap, compress_P_nonzero, compress_P_i, compress_P_j, &
-                      compress_P_el, soap, soap_cart_der, contract)
+                      compress_P_el, soap, soap_cart_der, contract, xyz)
 
   use, intrinsic :: iso_c_binding, only: c_loc, c_f_pointer
 
@@ -213,6 +218,9 @@ module soap_turbo_desc
 ! soap_cart_der, which is then not touched.
   logical, intent(in), optional :: contract
 
+! The pair vectors behind rjs; with them thetas and phis are not read.
+  real(dp), intent(in), optional :: xyz(:,:)
+
 ! Output variables
   real(dp), intent(inout) :: soap(:,:), soap_cart_der(:,:,:)
 !-------------------
@@ -237,7 +245,10 @@ module soap_turbo_desc
   logical :: do_hessian, do_contract
   real(dp), allocatable :: preflm(:), plm_array(:), prefl(:), fact_array(:), prefl_rad_der(:)
   real(dp), allocatable :: this_soap(:)
-  real(dp) :: amplitude, multiplicity, pi, rcut_max
+! sin and cos of every pair's theta and phi, computed once and shared by the
+! angular expansion, the Cartesian rotation and soap_contract
+  real(dp), allocatable :: trig_st(:), trig_ct(:), trig_sf(:), trig_cf(:)
+  real(dp) :: amplitude, multiplicity, pi, rcut_max, d, rho
 ! Real and imaginary parts held explicitly, so that the SOAP contractions below
 ! can be written as the dot products they are instead of as complex products
 ! whose imaginary half is then thrown away.
@@ -650,6 +661,45 @@ module soap_turbo_desc
 
 
 
+  allocate( trig_st(1:n_atom_pairs), trig_ct(1:n_atom_pairs), trig_sf(1:n_atom_pairs), trig_cf(1:n_atom_pairs) )
+  if( present(xyz) .and. soap_angles_from_vectors )then
+!   cos(theta) = z/r, sin(theta) = rho/r, cos(phi) = x/rho, sin(phi) = y/rho;
+!   the poles as in the neighbors list, phi = 0 on the z axis.
+!$omp parallel do default(none) shared(n_atom_pairs, rjs, xyz, trig_st, trig_ct, trig_sf, trig_cf) &
+!$omp private(k2, d, rho)
+    do k2 = 1, n_atom_pairs
+      d = rjs(k2)
+      rho = dsqrt(xyz(1,k2)**2 + xyz(2,k2)**2)
+      if( d == 0.d0 )then
+        trig_ct(k2) = 1.d0
+        trig_st(k2) = 0.d0
+      else if( dabs(xyz(3,k2)) >= d )then
+        trig_ct(k2) = sign(1.d0, xyz(3,k2))
+        trig_st(k2) = 0.d0
+      else
+        trig_ct(k2) = xyz(3,k2) / d
+        trig_st(k2) = rho / d
+      end if
+      if( rho == 0.d0 )then
+        trig_cf(k2) = 1.d0
+        trig_sf(k2) = 0.d0
+      else
+        trig_cf(k2) = xyz(1,k2) / rho
+        trig_sf(k2) = xyz(2,k2) / rho
+      end if
+    end do
+!$omp end parallel do
+  else
+!$omp parallel do default(none) shared(n_atom_pairs, thetas, phis, trig_st, trig_ct, trig_sf, trig_cf) private(k2)
+    do k2 = 1, n_atom_pairs
+      trig_st(k2) = dsin(thetas(k2))
+      trig_ct(k2) = dcos(thetas(k2))
+      trig_sf(k2) = dsin(phis(k2))
+      trig_cf(k2) = dcos(phis(k2))
+    end do
+!$omp end parallel do
+  end if
+
 ! For the angular expansion the masking works differently, since we do not have a species-augmented basis as in the
 ! radial expansion part.
   if( do_contract )then
@@ -657,13 +707,15 @@ module soap_turbo_desc
                                             rcut_max, l_max, eimphi, preflm, plm_array, prefl, prefm, &
                                             fact_array, mask, n_species, eimphi_rad_der, &
                                             do_derivatives, prefl_rad_der, angular_exp_coeff, angular_exp_coeff_rad_der, &
-                                            angular_exp_coeff_azi_der, angular_exp_coeff_pol_der, rad_ratio = ang_rl )
+                                            angular_exp_coeff_azi_der, angular_exp_coeff_pol_der, rad_ratio = ang_rl, &
+                                            cos_thetas = trig_ct, cos_phis = trig_cf, sin_phis = trig_sf )
   else
     call get_angular_expansion_coefficients(n_sites, n_neigh, thetas, phis, rjs, atom_sigma_t, atom_sigma_t_scaling, &
                                             rcut_max, l_max, eimphi, preflm, plm_array, prefl, prefm, &
                                             fact_array, mask, n_species, eimphi_rad_der, &
                                             do_derivatives, prefl_rad_der, angular_exp_coeff, angular_exp_coeff_rad_der, &
-                                            angular_exp_coeff_azi_der, angular_exp_coeff_pol_der )
+                                            angular_exp_coeff_azi_der, angular_exp_coeff_pol_der, &
+                                            cos_thetas = trig_ct, cos_phis = trig_cf, sin_phis = trig_sf )
   end if
   if( do_timing )then
     call cpu_time(time2)
@@ -913,7 +965,7 @@ module soap_turbo_desc
 !   n_soap divisions apiece.
 !$omp parallel do default(none) schedule(dynamic, 16) &
 !$omp shared(n_sites, n_neigh, k_first, sqrt_dot_p, n_soap, soap, soap_rad_der, soap_azi_der, &
-!$omp        soap_pol_der, thetas, phis, rjs, soap_cart_der) &
+!$omp        soap_pol_der, trig_st, trig_ct, trig_sf, trig_cf, rjs, soap_cart_der) &
 !$omp private(i, j, k, k2, k3, inv_p, inv_p3, dot_r, dot_a, dot_o, sv, sin_t, cos_t, sin_f, cos_f, &
 !$omp         inv_r, cx, cy, cz, px, py, pz, ax, ay, vr, va, vo)
     do i = 1, n_sites
@@ -938,10 +990,10 @@ module soap_turbo_desc
           dot_o = dot_o + sv*soap_pol_der(k, k2)
         end do
 
-        sin_t = dsin(thetas(k2))
-        cos_t = dcos(thetas(k2))
-        sin_f = dsin(phis(k2))
-        cos_f = dcos(phis(k2))
+        sin_t = trig_st(k2)
+        cos_t = trig_ct(k2)
+        sin_f = trig_sf(k2)
+        cos_f = trig_cf(k2)
         inv_r = 1.d0 / rjs(k2)
         cx =  sin_t*cos_f
         cy =  sin_t*sin_f
@@ -1092,13 +1144,17 @@ module soap_turbo_desc
       ct_n_soap_unc = n_soap_uncompressed
       ct_compress   = compress_soap
       ct_P_nonzero  = compress_P_nonzero
-      if( allocated(ct_sqrt_dot_p) ) deallocate( ct_sqrt_dot_p, ct_rjs, ct_thetas, ct_phis, ct_n_neigh, ct_skip )
-      allocate( ct_sqrt_dot_p(1:n_sites), ct_rjs(1:n_atom_pairs), ct_thetas(1:n_atom_pairs), &
-                ct_phis(1:n_atom_pairs), ct_n_neigh(1:n_sites), ct_skip(1:n_soap_uncompressed) )
+      if( allocated(ct_sqrt_dot_p) ) deallocate( ct_sqrt_dot_p, ct_rjs, ct_n_neigh, ct_skip )
+      allocate( ct_sqrt_dot_p(1:n_sites), ct_rjs(1:n_atom_pairs), &
+                ct_n_neigh(1:n_sites), ct_skip(1:n_soap_uncompressed) )
       ct_sqrt_dot_p = sqrt_dot_p(1:n_sites)
       ct_rjs        = rjs(1:n_atom_pairs)
-      ct_thetas     = thetas(1:n_atom_pairs)
-      ct_phis       = phis(1:n_atom_pairs)
+!     get_soap is done with the trig arrays, so they are handed over
+      if( allocated(ct_sin_t) ) deallocate( ct_sin_t, ct_cos_t, ct_sin_f, ct_cos_f )
+      call move_alloc(trig_st, ct_sin_t)
+      call move_alloc(trig_ct, ct_cos_t)
+      call move_alloc(trig_sf, ct_sin_f)
+      call move_alloc(trig_cf, ct_cos_f)
       ct_n_neigh    = n_neigh(1:n_sites)
       ct_skip       = skip_soap_component_flattened
       if( allocated(ct_P_el) ) deallocate( ct_P_el, ct_P_i, ct_P_j )
@@ -1897,7 +1953,7 @@ module soap_turbo_desc
 !$omp parallel default(none) &
 !$omp shared(soap, G, sgn, pair, cnk, A, cl, A_a, A_p, r, rd, k_first, n_max, k_max, l_max, n_soap, &
 !$omp        fourpi, sq2, ct_n_sites, ct_n_neigh, ct_sqrt_dot_p, ct_compress, ct_P_nonzero, ct_P_i, ct_P_j, &
-!$omp        ct_P_el, ct_skip, ct_n_soap_unc, ct_rjs, ct_thetas, ct_phis, nlist, ncnt, col_dense) &
+!$omp        ct_P_el, ct_skip, ct_n_soap_unc, ct_rjs, ct_sin_t, ct_cos_t, ct_sin_f, ct_cos_f, nlist, ncnt, col_dense) &
 !$omp private(i, j, k, k2, k3, kb, l, m, n, np, q, counter, base, x, qg, inv, ar, ai, br, &
 !$omp         cr, ci, er, ei, n_lo, n_hi, f_rad, f_azi, f_pol, sin_t, cos_t, sin_f, cos_f, inv_r, &
 !$omp         n0, t, a1, a2, a3, a4, p, Gp, Gu, Y, Hr, Hi, acc)
@@ -2082,10 +2138,10 @@ module soap_turbo_desc
         f_rad = fourpi*f_rad
         f_azi = fourpi*f_azi
         f_pol = fourpi*f_pol
-        sin_t = dsin(ct_thetas(k2))
-        cos_t = dcos(ct_thetas(k2))
-        sin_f = dsin(ct_phis(k2))
-        cos_f = dcos(ct_phis(k2))
+        sin_t = ct_sin_t(k2)
+        cos_t = ct_cos_t(k2)
+        sin_f = ct_sin_f(k2)
+        cos_f = ct_cos_f(k2)
         inv_r = 1.d0 / ct_rjs(k2)
         pair(1, k2) = sgn*( sin_t*cos_f*f_rad - cos_t*cos_f*inv_r*f_pol - sin_f*inv_r*f_azi )
         pair(2, k2) = sgn*( sin_t*sin_f*f_rad - cos_t*sin_f*inv_r*f_pol + cos_f*inv_r*f_azi )

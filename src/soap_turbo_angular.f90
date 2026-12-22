@@ -331,9 +331,11 @@ module soap_turbo_angular
 ! it into its own loop and does not pass this argument.
   subroutine get_eimphi_conjg(eimphi, prefl, prefm, fact_array, lmax, phi, rj, atom_sigma, &
                               scaling, do_derivatives, prefl_rad_der, eimphi_rad_der, eimphi_azi_der, &
-                              factors_only )
+                              factors_only, cosphi, sinphi )
     implicit none
     logical, intent(in), optional :: factors_only
+!   cos(phi) and sin(phi), when the caller already has them; phi is then not read
+    real(dp), intent(in), optional :: cosphi, sinphi
     real(dp), intent(in) :: rj, atom_sigma, scaling
     complex(dp) :: eimphi(:), eimphi_rad_der(:)
     complex(dp), optional :: eimphi_azi_der(:)
@@ -348,9 +350,14 @@ module soap_turbo_angular
 !   This is fast
     call get_ilexp(prefl, fact_array, lmax, rjbysigma)
 !   Complex exponential using Euler's formula and Chebyshev recursion
-    cosm2 = dcos(phi)
+    if( present(cosphi) .and. present(sinphi) )then
+      cosm2 = cosphi
+      sinm2 = -sinphi
+    else
+      cosm2 = dcos(phi)
+      sinm2 = -dsin(phi)
+    end if
     cosphi2 = 2.d0 * cosm2
-    sinm2 = -dsin(phi)
     cosm1 = 1.d0
     sinm1 = 0.d0
     prefm(0) = (1.d0, 0.d0)
@@ -563,9 +570,14 @@ module soap_turbo_angular
                                                 eimphi, preflm, plm_array, prefl, prefm, fact_array, &
                                                 mask, n_species, eimphi_rad_der, do_derivatives, &
                                                 prefl_rad_der, exp_coeff, exp_coeff_rad_der, &
-                                                exp_coeff_azi_der, exp_coeff_pol_der, rad_ratio )
+                                                exp_coeff_azi_der, exp_coeff_pol_der, rad_ratio, &
+                                                cos_thetas, cos_phis, sin_phis )
 
     implicit none
+!   cos(theta), cos(phi) and sin(phi) of every pair, when the caller already
+!   has them; thetas and phis are then not read
+    real(dp), intent(in), optional :: cos_thetas(:), cos_phis(:), sin_phis(:)
+    logical :: have_trig
 
     integer, intent(in) :: n_species
     integer :: lmax, kmax, n_neigh(:), n_sites, i, j, k, kk, kmax_der, i_sp
@@ -605,9 +617,11 @@ module soap_turbo_angular
     kmax_der = 1 + (lmax+1)*(lmax+2)/2 + lmax+1
     n_pairs = sum(n_neigh(1:n_sites))
     do_ratio = present(rad_ratio) .and. do_derivatives
+    have_trig = present(cos_thetas) .and. present(cos_phis) .and. present(sin_phis)
 
 !$omp parallel default(none) &
-!$omp shared(n_pairs, rjs, rcut, n_species, mask, kmax, kmax_der, lmax, do_derivatives, phis, thetas, &
+!$omp shared(have_trig, cos_thetas, cos_phis, sin_phis, n_pairs, rjs, rcut, n_species, mask, kmax, kmax_der, &
+!$omp        lmax, do_derivatives, phis, thetas, &
 !$omp        atom_sigma_in, atom_sigma_scaling, rcut2, fact_array, preflm, exp_coeff, &
 !$omp        exp_coeff_rad_der, exp_coeff_azi_der, exp_coeff_pol_der, eimphi, prefl, prefm, &
 !$omp        plm_array, eimphi_rad_der, prefl_rad_der, plm_a, plm_b, der_a, div_a, do_ratio, rad_ratio) &
@@ -662,14 +676,22 @@ module soap_turbo_angular
           cycle
         end if
 
-        phi = phis(k)
-        theta = thetas(k)
-        x = dcos(theta)
         atom_sigma = atom_sigma_in(i_sp) + atom_sigma_scaling(i_sp)*rj
         amplitude = rcut2 / atom_sigma**2
-        call get_eimphi_conjg( t_eimphi, t_prefl, t_prefm, fact_array, lmax, phi, rj, atom_sigma, &
-                               atom_sigma_scaling(i_sp), do_derivatives, t_prefl_rad_der, t_eimphi_rad_der, &
-                               factors_only = do_derivatives )
+        if( have_trig )then
+          x = cos_thetas(k)
+          phi = 0.d0
+          call get_eimphi_conjg( t_eimphi, t_prefl, t_prefm, fact_array, lmax, phi, rj, atom_sigma, &
+                                 atom_sigma_scaling(i_sp), do_derivatives, t_prefl_rad_der, t_eimphi_rad_der, &
+                                 factors_only = do_derivatives, cosphi = cos_phis(k), sinphi = sin_phis(k) )
+        else
+          phi = phis(k)
+          theta = thetas(k)
+          x = dcos(theta)
+          call get_eimphi_conjg( t_eimphi, t_prefl, t_prefm, fact_array, lmax, phi, rj, atom_sigma, &
+                                 atom_sigma_scaling(i_sp), do_derivatives, t_prefl_rad_der, t_eimphi_rad_der, &
+                                 factors_only = do_derivatives )
+        end if
 
         if( do_derivatives )then
 !         Plm up to lmax+1; its first kmax entries are the lmax array, which is
