@@ -739,11 +739,13 @@ time2 = MPI_wtime()
   mode = 0
   if( scaling_mode == "polynomial" ) mode =1
   if( basis == "poly3gauss" )then
-    call gpu_radial_poly3gauss(n_atom_pairs, n_species, mask_d, rjs_d, rcut_hard_d, n_sites, n_neigh_d, n_max, ntemp,&
+!   Applies the global scaling too; with interpolation_tables non-central
+!   pairs come off a device table (gap_soap_radial.cu).
+    call gpu_radial_poly3gauss(n_atom_pairs, n_species, mask_d, rjs_d, rcut_hard_d, k2_i_site_d, k2_start_d, n_max, ntemp,&
                                c_do_derivatives, radial_exp_coeff_d, radial_exp_coeff_der_d, rcut_soft_d, atom_sigma_r_d, &
                                radial_exp_coeff_temp1_d, radial_exp_coeff_temp2_d, radial_exp_coeff_der_temp_d, i_beg_d, &
                                i_end_d, atom_sigma_r_scaling_d, mode, radial_enhancement, amplitude_scaling_d, alpha_max_d, &
-                               nf_d, ntemp_der, W_d, gpu_stream) 
+                               nf_d, ntemp_der, W_d, global_scaling_d, gpu_stream)
 !     call get_radial_expansion_coefficients_poly3gauss(n_sites, n_neigh, rjs, alpha_max(i), rcut_soft(i), &
 !                                                       rcut_hard(i), atom_sigma_r(i), atom_sigma_r_scaling(i), &
 !                                                       amplitude_scaling(i), nf(i), W(i_beg(i):i_end(i),i_beg(i):i_end(i)), &
@@ -832,14 +834,17 @@ time2 = MPI_wtime()
   end if
   
 
-  call gpu_get_radial_exp_coeff_poly3gauss(radial_exp_coeff_d, radial_exp_coeff_der_d, &
-                                i_beg_d, i_end_d, &
-                                global_scaling_d, &
-                                n_max, n_atom_pairs, n_species, &
-                                c_do_derivatives, bintybint, &
-                                rcut_hard_d, &
-                                k2_i_site_d, k2_start_d, &
-                                gpu_stream)
+! gpu_radial_poly3gauss did this for poly3gauss.
+  if( basis /= "poly3gauss" )then
+    call gpu_get_radial_exp_coeff_poly3gauss(radial_exp_coeff_d, radial_exp_coeff_der_d, &
+                                  i_beg_d, i_end_d, &
+                                  global_scaling_d, &
+                                  n_max, n_atom_pairs, n_species, &
+                                  c_do_derivatives, bintybint, &
+                                  rcut_hard_d, &
+                                  k2_i_site_d, k2_start_d, &
+                                  gpu_stream)
+  end if
 
 ! Debug: dump the radial expansion coefficients and their derivatives at full
 ! precision, for a direct comparison against the CPU build. Enabled by setting
