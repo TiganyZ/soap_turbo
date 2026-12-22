@@ -555,12 +555,15 @@ module soap_turbo_angular
 !     four arrays up front and then overwrote nearly every column of them,
 !     which for l_max = 8 is a wasted 460 MB of stores per 160k pairs.
 !
+! rad_ratio, when present, replaces exp_coeff_rad_der: rad_ratio(l+1, k) =
+! prefl_rad_der(l)/prefl(l) - sig_fac, and er(k) = rad_ratio(l+1)*e(k).
+!
   subroutine get_angular_expansion_coefficients(n_sites, n_neigh, thetas, phis, rjs, atom_sigma_in, &
                                                 atom_sigma_scaling, rcut, lmax, &
                                                 eimphi, preflm, plm_array, prefl, prefm, fact_array, &
                                                 mask, n_species, eimphi_rad_der, do_derivatives, &
                                                 prefl_rad_der, exp_coeff, exp_coeff_rad_der, &
-                                                exp_coeff_azi_der, exp_coeff_pol_der )
+                                                exp_coeff_azi_der, exp_coeff_pol_der, rad_ratio )
 
     implicit none
 
@@ -569,6 +572,7 @@ module soap_turbo_angular
 !   contiguous, so that a column passes to ang_fill_pair without a copy.
     complex(dp), intent(out), contiguous :: exp_coeff(:,:), exp_coeff_rad_der(:,:), exp_coeff_azi_der(:,:), &
                                             exp_coeff_pol_der(:,:)
+    real(dp), intent(out), contiguous, optional :: rad_ratio(:,:)
     real(dp) :: thetas(:), phis(:), atom_sigma_in(:), atom_sigma, atom_sigma_scaling(:), rjs(:), x, theta, phi, rj
     real(dp), intent(in) :: rcut
     real(dp) :: amplitude, rcut2, sig_fac
@@ -583,8 +587,8 @@ module soap_turbo_angular
     real(dp), allocatable :: plm_array_der(:), plm_array_div_sin(:), plm_array_der_mul_sin(:), t_wk(:,:)
     complex(dp), allocatable :: t_eimphi(:), t_prefm(:), t_eimphi_rad_der(:)
     real(dp), allocatable :: t_plm_array(:), t_prefl(:), t_prefl_rad_der(:)
-    logical :: do_this
-    integer :: n_pairs
+    logical :: do_this, do_ratio
+    integer :: n_pairs, l
 
     kmax = 1 + lmax*(lmax+1)/2 + lmax
     rcut2 = rcut*rcut
@@ -600,13 +604,14 @@ module soap_turbo_angular
     call build_plm_der_tables(lmax)
     kmax_der = 1 + (lmax+1)*(lmax+2)/2 + lmax+1
     n_pairs = sum(n_neigh(1:n_sites))
+    do_ratio = present(rad_ratio) .and. do_derivatives
 
 !$omp parallel default(none) &
 !$omp shared(n_pairs, rjs, rcut, n_species, mask, kmax, kmax_der, lmax, do_derivatives, phis, thetas, &
 !$omp        atom_sigma_in, atom_sigma_scaling, rcut2, fact_array, preflm, exp_coeff, &
 !$omp        exp_coeff_rad_der, exp_coeff_azi_der, exp_coeff_pol_der, eimphi, prefl, prefm, &
-!$omp        plm_array, eimphi_rad_der, prefl_rad_der, plm_a, plm_b, der_a, div_a) &
-!$omp private(k, kk, i_sp, rj, do_this, phi, theta, x, atom_sigma, amplitude, sig_fac, &
+!$omp        plm_array, eimphi_rad_der, prefl_rad_der, plm_a, plm_b, der_a, div_a, do_ratio, rad_ratio) &
+!$omp private(k, kk, l, i_sp, rj, do_this, phi, theta, x, atom_sigma, amplitude, sig_fac, &
 !$omp         plm_array_der, plm_array_div_sin, plm_array_der_mul_sin, t_wk, t_eimphi, t_prefm, &
 !$omp         t_eimphi_rad_der, t_plm_array, t_prefl, t_prefl_rad_der)
     allocate( t_eimphi(1:size(eimphi)), t_prefm(0:size(prefm)-1), t_plm_array(1:size(plm_array)) )
@@ -641,10 +646,18 @@ module soap_turbo_angular
           end do
           if( do_derivatives )then
             do kk = 1, kmax
-              exp_coeff_rad_der(kk, k) = (0.d0, 0.d0)
               exp_coeff_azi_der(kk, k) = (0.d0, 0.d0)
               exp_coeff_pol_der(kk, k) = (0.d0, 0.d0)
             end do
+            if( do_ratio )then
+              do l = 0, lmax
+                rad_ratio(l+1, k) = 0.d0
+              end do
+            else
+              do kk = 1, kmax
+                exp_coeff_rad_der(kk, k) = (0.d0, 0.d0)
+              end do
+            end if
           end if
           cycle
         end if
@@ -665,11 +678,28 @@ module soap_turbo_angular
           call plm_with_der(lmax, kmax_der, kmax, x, plm_a, plm_b, der_a, div_a, plm_array_der, &
                             plm_array_div_sin, plm_array_der_mul_sin)
           sig_fac = 2.d0 * atom_sigma_scaling(i_sp) / atom_sigma
-          call ang_fill_pair(kmax, lmax, amplitude, sig_fac, preflm(1:kmax), plm_array_der(1:kmax), &
-                             plm_array_div_sin, plm_array_der_mul_sin, t_prefl, t_prefl_rad_der, t_prefm, &
-                             exp_coeff(:, k), exp_coeff_rad_der(:, k), exp_coeff_azi_der(:, k), &
-                             exp_coeff_pol_der(:, k), t_wk(:, 1), t_wk(:, 2), t_wk(:, 3), t_wk(:, 4), &
-                             t_wk(:, 5), t_wk(:, 6), t_wk(:, 7), t_wk(:, 8))
+          if( do_ratio )then
+!           er(k) = v*(pld(l) - sig_fac*pl(l))*pm(m) = (pld(l)/pl(l) - sig_fac)*e(k).
+!           pl(l) = 0 makes e(k) and pld(l) zero (get_ilexp_der below rj 1e-5):
+!           the first term is then 0.
+            do l = 0, lmax
+              if( t_prefl(l) /= 0.d0 )then
+                rad_ratio(l+1, k) = t_prefl_rad_der(l) / t_prefl(l) - sig_fac
+              else
+                rad_ratio(l+1, k) = -sig_fac
+              end if
+            end do
+            call ang_fill_pair_noer(kmax, lmax, amplitude, preflm(1:kmax), plm_array_der(1:kmax), &
+                                    plm_array_div_sin, plm_array_der_mul_sin, t_prefl, t_prefm, &
+                                    exp_coeff(:, k), exp_coeff_azi_der(:, k), exp_coeff_pol_der(:, k), &
+                                    t_wk(:, 1), t_wk(:, 2))
+          else
+            call ang_fill_pair(kmax, lmax, amplitude, sig_fac, preflm(1:kmax), plm_array_der(1:kmax), &
+                               plm_array_div_sin, plm_array_der_mul_sin, t_prefl, t_prefl_rad_der, t_prefm, &
+                               exp_coeff(:, k), exp_coeff_rad_der(:, k), exp_coeff_azi_der(:, k), &
+                               exp_coeff_pol_der(:, k), t_wk(:, 1), t_wk(:, 2), t_wk(:, 3), t_wk(:, 4), &
+                               t_wk(:, 5), t_wk(:, 6), t_wk(:, 7), t_wk(:, 8))
+          end if
         else
           call get_plm_array(t_plm_array, lmax, x)
           do kk = 1, kmax
@@ -746,6 +776,49 @@ module soap_turbo_angular
     end do
 
   end subroutine ang_fill_pair
+!**************************************************************************
+
+
+
+!**************************************************************************
+!
+! ang_fill_pair without er, for rad_ratio callers: e, ea and ep the same bits.
+!
+  subroutine ang_fill_pair_noer(kmax, lmax, amplitude, preflm, plm, pdiv, pmul, pl, pm, &
+                                e, ea, ep, tr, ti)
+
+    implicit none
+
+    integer, intent(in) :: kmax, lmax
+    real(dp), intent(in) :: amplitude, preflm(kmax), plm(kmax), pdiv(kmax), pmul(kmax)
+    real(dp), intent(in) :: pl(0:lmax)
+    complex(dp), intent(in) :: pm(0:lmax)
+    complex(dp), intent(out) :: e(kmax), ea(kmax), ep(kmax)
+    real(dp), intent(out) :: tr(kmax), ti(kmax)
+    real(dp) :: u, v, w
+    integer :: l, m, k
+
+    k = 0
+    do l = 0, lmax
+      do m = 0, l
+        k = k + 1
+        tr(k)  = pl(l)  * dble(pm(m))
+        ti(k)  = pl(l)  * aimag(pm(m))
+      end do
+    end do
+
+    do k = 1, kmax
+      u = amplitude * preflm(k)
+      v = u * plm(k)
+      e(k) = cmplx(v * tr(k), v * ti(k), dp)
+!     multiplying by i is a swap and a sign
+      w = u * pdiv(k)
+      ea(k) = cmplx(-(w * ti(k)), w * tr(k), dp)
+      w = u * pmul(k)
+      ep(k) = cmplx(w * tr(k), w * ti(k), dp)
+    end do
+
+  end subroutine ang_fill_pair_noer
 !**************************************************************************
 
 
