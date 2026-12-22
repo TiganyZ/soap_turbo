@@ -46,9 +46,22 @@ module soap_turbo_desc
  private :: real64
  private :: int32
  private :: int64
+ private :: dump_cnk_on
 
 
   contains
+
+!**************************************************************************
+! Whether the TURBOGAP_DUMP_CNK debug dump is requested.
+  logical function dump_cnk_on()
+    implicit none
+    character(len=32) :: value
+    integer :: length
+
+    call get_environment_variable( "TURBOGAP_DUMP_CNK", value, length )
+    dump_cnk_on = length > 0
+  end function dump_cnk_on
+!**************************************************************************
 
 !**************************************************************************
   subroutine get_soap(n_sites, n_neigh, n_species, species, species_multiplicity, n_atom_pairs, mask, rjs, &
@@ -261,6 +274,11 @@ module soap_turbo_desc
  integer(c_size_t) :: st_cnk_rap_der
  integer(c_size_t) :: st_rad_exp_coeff_der_double
  integer(c_size_t) :: st_ang_exp_coeff_rad_der
+ integer(c_size_t) :: st_ang_rl
+! Contract mode: no angular derivative is stored; ang_rl_d holds the per-pair
+! factors gpu_soap_pair_contract forms them from.
+ logical :: contract_ang
+ type(c_ptr) :: ang_rl_d
  integer(c_size_t) :: st_mask_d
  integer(c_size_t) :: st_size_rcut_hard
  integer(c_size_t) :: st_size_atom_sigma_r
@@ -793,7 +811,20 @@ time2 = MPI_wtime()
   st_size_angular_exp_coeff=k_max*n_atom_pairs*sizeof(angular_exp_coeff(1,1))
   call gpu_malloc_async(angular_exp_coeff_d,st_size_angular_exp_coeff,gpu_stream) 
 
-  if (do_derivatives) then 
+  keep = .false.
+  if( present(keep_expansion) ) keep = keep_expansion .and. do_derivatives
+! Not with the cnk dump, which reads the stored derivatives, nor above l_max 60,
+! where the contraction's factorial ratios leave double range.
+  contract_ang = keep .and. .not. dump_cnk_on() .and. l_max <= 60
+  ang_rl_d = c_null_ptr
+  angular_exp_coeff_rad_der_d = c_null_ptr
+  angular_exp_coeff_azi_der_d = c_null_ptr
+  angular_exp_coeff_pol_der_d = c_null_ptr
+  if( contract_ang )then
+!    (2*l_max+6) x n_atom_pairs doubles, then n_atom_pairs+2 ints
+     st_ang_rl=(2*l_max+6)*n_atom_pairs*sizeof(rcut_max) + (n_atom_pairs+2)*sizeof(n_atom_pairs)
+     call gpu_malloc_async(ang_rl_d,st_ang_rl,gpu_stream)
+  else if (do_derivatives) then
      st_ang_exp_coeff_rad_der=k_max*n_atom_pairs*sizeof(angular_exp_coeff_rad_der(1,1))
      call gpu_malloc_async(angular_exp_coeff_rad_der_d,st_ang_exp_coeff_rad_der,gpu_stream)
      call gpu_malloc_async(angular_exp_coeff_azi_der_d,st_ang_exp_coeff_rad_der,gpu_stream)
@@ -848,6 +879,27 @@ time2 = MPI_wtime()
   !                                         atom_sigma_t_d, atom_sigma_t_scaling_d,gpu_stream)
 
 
+  if( contract_ang )then
+  call get_angular_expansion_coefficients(&
+         l_max,                 &
+         n_atom_pairs,         &
+         n_species,            &
+         do_derivatives,       &
+         rcut_max,                 &
+         atom_sigma_t_d,      &
+         atom_sigma_t_scaling_d, &
+         angular_exp_coeff_azi_der_d,  &
+         angular_exp_coeff_d,          &
+         angular_exp_coeff_pol_der_d,  &
+         angular_exp_coeff_rad_der_d,  &
+         mask_d,               &
+         phis_d,               &
+         preflm_d,             &
+         rjs_d,                &
+         thetas_d,             &
+         gpu_stream,           &
+         ang_rl_d)
+  else
   call get_angular_expansion_coefficients(&
          l_max,                 &  
          n_atom_pairs,         &
@@ -866,6 +918,7 @@ time2 = MPI_wtime()
          rjs_d,                &
          thetas_d,             &
          gpu_stream)
+  end if
 
   if( do_timing )then
 #ifdef _MPIF90
@@ -932,8 +985,7 @@ time1 = MPI_wtime()
 !    The device buffer is laid out as (n_atom_pairs, k_max, n_max), i.e. the
 !    transpose of the host cnk_rad_der(k_max, n_max, n_atom_pairs), so it is
 !    received into a matching temporary and written in (k2, n, k) order.
-     call get_environment_variable( "TURBOGAP_DUMP_CNK", dump_env, dump_len )
-     if( dump_len > 0 )then
+     if( dump_cnk_on() )then
        st_cnk_rap_der=k_max*n_max*n_atom_pairs*sizeof(cnk_rad_der(1,1,1))
        call gpu_malloc_async(cnk_rad_der_d,st_cnk_rap_der,gpu_stream)
        call gpu_malloc_async(cnk_azi_der_d,st_cnk_rap_der,gpu_stream)
@@ -1077,11 +1129,10 @@ time1 = MPI_wtime()
                                     n_sites, n_soap, n_max,l_max, gpu_stream)
 
 
-  keep = .false.
-  if( present(keep_expansion) ) keep = keep_expansion .and. do_derivatives
   if( keep )then
      call gpu_soap_keep_expansion(soap_d, sqrt_dot_p_d, cnk_d, radial_exp_coeff_d, radial_exp_coeff_der_d, &
           angular_exp_coeff_d, angular_exp_coeff_rad_der_d, angular_exp_coeff_azi_der_d, angular_exp_coeff_pol_der_d, &
+          ang_rl_d, preflm_d, &
           rjs_d, thetas_d, phis_d, k2_i_site_d, k2_start_d, n_neigh_d, multiplicity_array_d, skip_soap_component_d, &
           rcut_max, n_sites, n_atom_pairs, n_soap, k_max, n_max, l_max, gpu_stream)
   else if( do_derivatives )then

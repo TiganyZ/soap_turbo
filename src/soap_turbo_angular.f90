@@ -510,7 +510,8 @@ module soap_turbo_angular
          preflm_d,             &
          rjs_d,                &
          thetas_d,             &
-         gpu_stream)
+         gpu_stream,           &
+         rl_d)
 
     
     implicit none
@@ -544,6 +545,9 @@ module soap_turbo_angular
  type(c_ptr), intent(inout) :: rjs_d
  type(c_ptr), intent(inout) :: thetas_d
  type(c_ptr), intent(inout) :: gpu_stream
+! Present: contract mode, exp_coeff_d alone written, and rl_d the per-pair
+! record of cuda_get_contract_rl, (2*lmax+6)*n_atom_pairs doubles, n_atom_pairs+2 ints.
+ type(c_ptr), intent(in), optional :: rl_d
 
     ! Internal GPU pointers 
  type(c_ptr) :: eimphi_azi_der_global_d
@@ -583,6 +587,20 @@ module soap_turbo_angular
     
     call gpu_malloc_async(prefl_array_global_d, st_prefl_array_global,gpu_stream) 
     call gpu_malloc_async(plm_array_global_d, st_plm_array_global,gpu_stream) 
+
+    if( present(rl_d) )then
+       call gpu_get_plm_array_global(plm_array_global_d, n_atom_pairs, kmax, &
+              lmax, thetas_d, gpu_stream)
+       call gpu_get_exp_coeff_contract(rjs_d, phis_d, thetas_d, &
+                                       mask_d, atom_sigma_in_d, atom_sigma_scaling_d, &
+                                       rcut, n_atom_pairs, n_species, lmax, kmax, &
+                                       prefl_array_global_d, plm_array_global_d, &
+                                       preflm_d, exp_coeff_d, rl_d, gpu_stream)
+       call gpu_free_async(plm_array_global_d,gpu_stream)
+       call gpu_free_async(prefl_array_global_d,gpu_stream)
+       return
+    end if
+
     call gpu_malloc_async(eimphi_global_d, st_eimphi_global,gpu_stream)
 
     if(do_derivatives) then
