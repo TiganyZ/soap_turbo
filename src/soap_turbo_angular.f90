@@ -254,6 +254,71 @@ module soap_turbo_angular
 
 
 !**************************************************************************
+! get_plm_array(plm, lmax+1, x) and get_plm_array_der(plm, lmax, x, div_sin,
+! der_mul_sin) in one, with the same element expressions. The tables pa, pb
+! (lmax+1) and da, dva (lmax) are built by the caller, outside the parallel region.
+  subroutine plm_with_der(lmax, kmax1, kmax, x, pa, pb, da, dva, plm, div_sin, der_mul_sin)
+
+    implicit none
+    integer, intent(in) :: lmax, kmax1, kmax
+    real(dp), intent(in) :: x, pa(kmax1), pb(kmax1), da(kmax), dva(kmax)
+    real(dp), intent(out) :: plm(kmax1), div_sin(kmax), der_mul_sin(kmax)
+    real(dp) :: sq, x2
+    integer :: l, m, k0, k1
+
+    x2 = x*x
+    sq = dsqrt(1.d0 - x2)
+!   Plm up to lmax+1, seeds as in get_plm_array
+    plm(1) = 1.d0
+    plm(2) = x
+    plm(3) = - sq
+    if( lmax > 0 )then
+      plm(4) = 1.5d0*x2 - 0.5d0
+      plm(5) = -3.d0 * x * sq
+      plm(6) = 3.d0 - 3.d0*x2
+    end if
+    do l = 3, lmax+1
+      k0 = 1 + l*(l+1)/2
+!$omp simd
+      do m = 0, l-2
+        plm(k0+m) = pa(k0+m)*x*plm(k0+m-l) - pb(k0+m)*plm(k0+m-2*l+1)
+      end do
+      plm(k0+l-1) = x * dfloat(2*l-1) * plm(k0-1)
+      plm(k0+l) = - dfloat(2*l-1) * sq * plm(k0-1)
+    end do
+
+!   sin(t) * d(Plm(cos(t)))/d(cos(t)), see get_plm_array_der
+    der_mul_sin(1) = 0.d0
+    do l = 1, lmax
+      k0 = 1 + l*(l+1)/2
+      der_mul_sin(k0) = -0.5d0 * plm(k0+1) + (-0.5d0 * plm(k0+1))
+!$omp simd
+      do m = 1, l-1
+        der_mul_sin(k0+m) = da(k0+m) * plm(k0+m-1) + (-0.5d0 * plm(k0+m+1))
+      end do
+      der_mul_sin(k0+l) = da(k0+l) * plm(k0+l-1)
+    end do
+
+!   -m * Plm(cos(t))/sin(t), see get_plm_array_der
+    do l = 0, lmax
+      k0 = 1 + l*(l+1)/2
+      k1 = 1 + (l+1)*(l+2)/2
+      div_sin(k0) = 0.d0
+!$omp simd
+      do m = 1, l
+        div_sin(k0+m) = dva(k0+m) * plm(k1+m-1) + 0.5d0 * plm(k1+m+1)
+      end do
+    end do
+  return
+  end subroutine
+!**************************************************************************
+
+
+
+
+
+
+!**************************************************************************
 !
 ! This subroutine returns the complex conjugate of all the e^{imphi}.
 ! It also calls the ilexp function and multiplies its result times the
@@ -265,8 +330,10 @@ module soap_turbo_angular
 ! azimuthal derivative is i*eimphi, so get_angular_expansion_coefficients folds
 ! it into its own loop and does not pass this argument.
   subroutine get_eimphi_conjg(eimphi, prefl, prefm, fact_array, lmax, phi, rj, atom_sigma, &
-                              scaling, do_derivatives, prefl_rad_der, eimphi_rad_der, eimphi_azi_der )
+                              scaling, do_derivatives, prefl_rad_der, eimphi_rad_der, eimphi_azi_der, &
+                              factors_only )
     implicit none
+    logical, intent(in), optional :: factors_only
     real(dp), intent(in) :: rj, atom_sigma, scaling
     complex(dp) :: eimphi(:), eimphi_rad_der(:)
     complex(dp), optional :: eimphi_azi_der(:)
@@ -296,6 +363,12 @@ module soap_turbo_angular
       sinm1 = sin0
       prefm(l) = cos0*(1.d0, 0.d0) - sin0*(0.d0, 1.d0)
     end do
+    if( present(factors_only) )then
+      if( factors_only )then
+        if( do_derivatives ) call get_ilexp_der(prefl, lmax, rj, atom_sigma, scaling, prefl_rad_der)
+        return
+      end if
+    end if
     k = 1
     do l = 0, lmax
       pref = prefl(l)
@@ -493,21 +566,23 @@ module soap_turbo_angular
 
     integer, intent(in) :: n_species
     integer :: lmax, kmax, n_neigh(:), n_sites, i, j, k, kk, kmax_der, i_sp
-    complex(dp), intent(out) :: exp_coeff(:,:), exp_coeff_rad_der(:,:), exp_coeff_azi_der(:,:), exp_coeff_pol_der(:,:)
+!   contiguous, so that a column passes to ang_fill_pair without a copy.
+    complex(dp), intent(out), contiguous :: exp_coeff(:,:), exp_coeff_rad_der(:,:), exp_coeff_azi_der(:,:), &
+                                            exp_coeff_pol_der(:,:)
     real(dp) :: thetas(:), phis(:), atom_sigma_in(:), atom_sigma, atom_sigma_scaling(:), rjs(:), x, theta, phi, rj
     real(dp), intent(in) :: rcut
-    real(dp) :: amplitude, rcut2, sig_fac, u, v
+    real(dp) :: amplitude, rcut2, sig_fac
 !   I should probably allocate and save these variables internally to minimize the number of variables that
 !   need to be passed to this subroutine
     complex(dp) :: eimphi(:), eimphi_rad_der(:)
-    real(dp) :: preflm(:), plm_array(:)
+    real(dp), contiguous :: preflm(:)
+    real(dp) :: plm_array(:)
     real(dp) :: prefl(0:), fact_array(:), prefl_rad_der(0:)
     complex(dp) :: prefm(0:)
     logical, intent(in) :: mask(:,:), do_derivatives
-    real(dp), allocatable :: plm_array_der(:), plm_array_div_sin(:), plm_array_der_mul_sin(:)
+    real(dp), allocatable :: plm_array_der(:), plm_array_div_sin(:), plm_array_der_mul_sin(:), t_wk(:,:)
     complex(dp), allocatable :: t_eimphi(:), t_prefm(:), t_eimphi_rad_der(:)
     real(dp), allocatable :: t_plm_array(:), t_prefl(:), t_prefl_rad_der(:)
-    complex(dp) :: ec, ez
     logical :: do_this
     integer :: n_pairs
 
@@ -530,9 +605,9 @@ module soap_turbo_angular
 !$omp shared(n_pairs, rjs, rcut, n_species, mask, kmax, kmax_der, lmax, do_derivatives, phis, thetas, &
 !$omp        atom_sigma_in, atom_sigma_scaling, rcut2, fact_array, preflm, exp_coeff, &
 !$omp        exp_coeff_rad_der, exp_coeff_azi_der, exp_coeff_pol_der, eimphi, prefl, prefm, &
-!$omp        plm_array, eimphi_rad_der, prefl_rad_der) &
-!$omp private(k, kk, i_sp, rj, do_this, phi, theta, x, atom_sigma, amplitude, sig_fac, u, v, ec, ez, &
-!$omp         plm_array_der, plm_array_div_sin, plm_array_der_mul_sin, t_eimphi, t_prefm, &
+!$omp        plm_array, eimphi_rad_der, prefl_rad_der, plm_a, plm_b, der_a, div_a) &
+!$omp private(k, kk, i_sp, rj, do_this, phi, theta, x, atom_sigma, amplitude, sig_fac, &
+!$omp         plm_array_der, plm_array_div_sin, plm_array_der_mul_sin, t_wk, t_eimphi, t_prefm, &
 !$omp         t_eimphi_rad_der, t_plm_array, t_prefl, t_prefl_rad_der)
     allocate( t_eimphi(1:size(eimphi)), t_prefm(0:size(prefm)-1), t_plm_array(1:size(plm_array)) )
     allocate( t_prefl(0:size(prefl)-1) )
@@ -540,6 +615,7 @@ module soap_turbo_angular
       allocate( plm_array_der(1:kmax_der) )
       allocate( plm_array_div_sin(1:kmax) )
       allocate( plm_array_der_mul_sin(1:kmax) )
+      allocate( t_wk(1:kmax, 1:8) )
       allocate( t_eimphi_rad_der(1:size(eimphi_rad_der)), t_prefl_rad_der(0:size(prefl_rad_der)-1) )
     else
       allocate( t_eimphi_rad_der(1:1), t_prefl_rad_der(0:0) )
@@ -579,25 +655,21 @@ module soap_turbo_angular
         atom_sigma = atom_sigma_in(i_sp) + atom_sigma_scaling(i_sp)*rj
         amplitude = rcut2 / atom_sigma**2
         call get_eimphi_conjg( t_eimphi, t_prefl, t_prefm, fact_array, lmax, phi, rj, atom_sigma, &
-                               atom_sigma_scaling(i_sp), do_derivatives, t_prefl_rad_der, t_eimphi_rad_der )
+                               atom_sigma_scaling(i_sp), do_derivatives, t_prefl_rad_der, t_eimphi_rad_der, &
+                               factors_only = do_derivatives )
 
         if( do_derivatives )then
 !         Plm up to lmax+1; its first kmax entries are the lmax array, which is
 !         why plm_array itself is not filled again here
-          call get_plm_array(plm_array_der, lmax+1, x)
-          call get_plm_array_der(plm_array_der, lmax, x, plm_array_div_sin, plm_array_der_mul_sin)
+          if( dabs(x) > 1.d0 ) write(*,*) "Bad arguments for associated Legendre polynomial"
+          call plm_with_der(lmax, kmax_der, kmax, x, plm_a, plm_b, der_a, div_a, plm_array_der, &
+                            plm_array_div_sin, plm_array_der_mul_sin)
           sig_fac = 2.d0 * atom_sigma_scaling(i_sp) / atom_sigma
-          do kk = 1, kmax
-            u  = amplitude * preflm(kk)
-            v  = u * plm_array_der(kk)
-            ec = v * t_eimphi(kk)
-            exp_coeff(kk, k)         = ec
-            exp_coeff_rad_der(kk, k) = v * t_eimphi_rad_der(kk) - sig_fac * ec
-!           multiplying by i is a swap and a sign, not a complex multiply
-            ez = u * plm_array_div_sin(kk) * t_eimphi(kk)
-            exp_coeff_azi_der(kk, k) = dcmplx( -aimag(ez), dble(ez) )
-            exp_coeff_pol_der(kk, k) = u * plm_array_der_mul_sin(kk) * t_eimphi(kk)
-          end do
+          call ang_fill_pair(kmax, lmax, amplitude, sig_fac, preflm(1:kmax), plm_array_der(1:kmax), &
+                             plm_array_div_sin, plm_array_der_mul_sin, t_prefl, t_prefl_rad_der, t_prefm, &
+                             exp_coeff(:, k), exp_coeff_rad_der(:, k), exp_coeff_azi_der(:, k), &
+                             exp_coeff_pol_der(:, k), t_wk(:, 1), t_wk(:, 2), t_wk(:, 3), t_wk(:, 4), &
+                             t_wk(:, 5), t_wk(:, 6), t_wk(:, 7), t_wk(:, 8))
         else
           call get_plm_array(t_plm_array, lmax, x)
           do kk = 1, kmax
@@ -608,13 +680,72 @@ module soap_turbo_angular
 !$omp end do
 
     if( do_derivatives )then
-      deallocate( plm_array_der, plm_array_div_sin, plm_array_der_mul_sin )
+      deallocate( plm_array_der, plm_array_div_sin, plm_array_der_mul_sin, t_wk )
     end if
     deallocate( t_eimphi, t_prefm, t_plm_array, t_prefl, t_eimphi_rad_der, t_prefl_rad_der )
 !$omp end parallel
 
   return
   end subroutine get_angular_expansion_coefficients
+!**************************************************************************
+
+
+
+!**************************************************************************
+!
+! One pair's four outputs, k = 1 + l*(l+1)/2 + m, te = prefl(l)*prefm(m),
+! ted = prefl_rad_der(l)*prefm(m), u = amplitude*preflm(k), v = u*plm(k):
+!   e = v*te,  er = v*ted - sig_fac*e,  ea = i*(u*pdiv)*te,  ep = (u*pmul)*te.
+! Real arithmetic: gfortran forms real*complex as a full complex product. er's
+! two products are subtracted in a loop of their own so they are not one FMA.
+! tr to a2i are the caller's per-thread scratch.
+!
+  subroutine ang_fill_pair(kmax, lmax, amplitude, sig_fac, preflm, plm, pdiv, pmul, pl, pld, pm, &
+                           e, er, ea, ep, tr, ti, tdr, tdi, a1r, a1i, a2r, a2i)
+
+    implicit none
+
+    integer, intent(in) :: kmax, lmax
+    real(dp), intent(in) :: amplitude, sig_fac, preflm(kmax), plm(kmax), pdiv(kmax), pmul(kmax)
+    real(dp), intent(in) :: pl(0:lmax), pld(0:lmax)
+    complex(dp), intent(in) :: pm(0:lmax)
+    complex(dp), intent(out) :: e(kmax), er(kmax), ea(kmax), ep(kmax)
+    real(dp), intent(out) :: tr(kmax), ti(kmax), tdr(kmax), tdi(kmax), a1r(kmax), a1i(kmax), a2r(kmax), a2i(kmax)
+    real(dp) :: u, v, w, ecr, eci
+    integer :: l, m, k
+
+    k = 0
+    do l = 0, lmax
+      do m = 0, l
+        k = k + 1
+        tr(k)  = pl(l)  * dble(pm(m))
+        ti(k)  = pl(l)  * aimag(pm(m))
+        tdr(k) = pld(l) * dble(pm(m))
+        tdi(k) = pld(l) * aimag(pm(m))
+      end do
+    end do
+
+    do k = 1, kmax
+      u = amplitude * preflm(k)
+      v = u * plm(k)
+      ecr = v * tr(k)
+      eci = v * ti(k)
+      e(k) = cmplx(ecr, eci, dp)
+      a1r(k) = v * tdr(k)
+      a1i(k) = v * tdi(k)
+      a2r(k) = sig_fac * ecr
+      a2i(k) = sig_fac * eci
+!     multiplying by i is a swap and a sign
+      w = u * pdiv(k)
+      ea(k) = cmplx(-(w * ti(k)), w * tr(k), dp)
+      w = u * pmul(k)
+      ep(k) = cmplx(w * tr(k), w * ti(k), dp)
+    end do
+    do k = 1, kmax
+      er(k) = cmplx(a1r(k) - a2r(k), a1i(k) - a2i(k), dp)
+    end do
+
+  end subroutine ang_fill_pair
 !**************************************************************************
 
 
