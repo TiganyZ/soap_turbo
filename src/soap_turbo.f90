@@ -73,7 +73,7 @@ module soap_turbo_desc
                       soap_d,  soap_cart_der_d, n_neigh_d,&
                       & W_d, S_d, multiplicity_array_d,&
                       & st_W_d, st_S_d, st_multiplicity_array_d,&
-                      & recompute_basis, cublas_handle , gpu_stream, keep_expansion)
+                      & recompute_basis, cublas_handle , gpu_stream, keep_expansion, xyz_d)
 
     !, time_misca,time_get_rad, time_get_ang, time_get_cart)
 
@@ -104,6 +104,9 @@ module soap_turbo_desc
 ! Keep the expansion for gpu_soap_pair_contract instead of forming soap_cart_der_d.
  logical, intent(in), optional :: keep_expansion
  logical :: keep
+! The pair vectors behind rjs on the device, 3 x n_atom_pairs; with them thetas
+! and phis are not read.
+ type(c_ptr), intent(in), optional :: xyz_d
  logical, intent(in) :: do_timing
  logical, intent(in) :: compress_soap
  logical, intent(in), target :: mask(:,:)
@@ -226,6 +229,8 @@ module soap_turbo_desc
  integer :: maxneigh
  type(c_ptr) :: thetas_d
  type(c_ptr) :: phis_d
+! cos theta, sin theta, cos phi, sin phi of every pair, n_atom_pairs each
+ type(c_ptr) :: trig_d
  type(c_ptr) :: rjs_d
  type(c_ptr) :: k2_i_site_d
  type(c_ptr) :: k3_index_d
@@ -602,7 +607,7 @@ time2 = MPI_wtime()
   st_n_atom_pairs_int=n_atom_pairs*sizeof(k3_index(1))
   st_n_sites_int=n_sites*sizeof(n_neigh(1))
   st_n_sites_double=n_sites*sizeof(sqrt_dot_p(1))
-  st_n_atom_pairs_double=n_atom_pairs*sizeof(thetas(1))
+  st_n_atom_pairs_double=n_atom_pairs*sizeof(rjs(1))
   st_skip_component=sizeof(skip_soap_component)
 
   ! sqrt_dot_p = 0.d0
@@ -805,10 +810,20 @@ time2 = MPI_wtime()
     time1 = time2
   end if
 
-  call gpu_malloc_async(phis_d,st_n_atom_pairs_double, gpu_stream)
-  call cpy_htod(c_loc(phis),phis_d, st_n_atom_pairs_double, gpu_stream) 
-  call gpu_malloc_async(thetas_d,st_n_atom_pairs_double, gpu_stream)
-  call cpy_htod(c_loc(thetas),thetas_d, st_n_atom_pairs_double, gpu_stream)
+! The angles' sines and cosines, once for the expansion and the rotation back to
+! Cartesian: from xyz_d when given, otherwise from thetas and phis.
+  call gpu_malloc_async(trig_d, 4*st_n_atom_pairs_double, gpu_stream)
+  if( present(xyz_d) )then
+     call gpu_soap_pair_trig(n_atom_pairs, rjs_d, xyz_d, c_null_ptr, c_null_ptr, trig_d, gpu_stream)
+  else
+     call gpu_malloc_async(phis_d,st_n_atom_pairs_double, gpu_stream)
+     call cpy_htod(c_loc(phis),phis_d, st_n_atom_pairs_double, gpu_stream)
+     call gpu_malloc_async(thetas_d,st_n_atom_pairs_double, gpu_stream)
+     call cpy_htod(c_loc(thetas),thetas_d, st_n_atom_pairs_double, gpu_stream)
+     call gpu_soap_pair_trig(n_atom_pairs, rjs_d, c_null_ptr, thetas_d, phis_d, trig_d, gpu_stream)
+     call gpu_free_async(thetas_d,gpu_stream)
+     call gpu_free_async(phis_d,gpu_stream)
+  end if
 
   st_size_angular_exp_coeff=k_max*n_atom_pairs*sizeof(angular_exp_coeff(1,1))
   call gpu_malloc_async(angular_exp_coeff_d,st_size_angular_exp_coeff,gpu_stream) 
@@ -898,10 +913,9 @@ time2 = MPI_wtime()
          angular_exp_coeff_pol_der_d,  &
          angular_exp_coeff_rad_der_d,  &
          mask_d,               &
-         phis_d,               &
+         trig_d,               &
          preflm_d,             &
          rjs_d,                &
-         thetas_d,             &
          gpu_stream,           &
          ang_rl_d)
   else
@@ -918,10 +932,9 @@ time2 = MPI_wtime()
          angular_exp_coeff_pol_der_d,  &
          angular_exp_coeff_rad_der_d,  &
          mask_d,               &
-         phis_d,               &
+         trig_d,               &
          preflm_d,             &
          rjs_d,                &
-         thetas_d,             &
          gpu_stream)
   end if
 
@@ -1138,7 +1151,7 @@ time1 = MPI_wtime()
      call gpu_soap_keep_expansion(soap_d, sqrt_dot_p_d, cnk_d, radial_exp_coeff_d, radial_exp_coeff_der_d, &
           angular_exp_coeff_d, angular_exp_coeff_rad_der_d, angular_exp_coeff_azi_der_d, angular_exp_coeff_pol_der_d, &
           ang_rl_d, preflm_d, &
-          rjs_d, thetas_d, phis_d, k2_i_site_d, k2_start_d, n_neigh_d, multiplicity_array_d, skip_soap_component_d, &
+          rjs_d, trig_d, k2_i_site_d, k2_start_d, n_neigh_d, multiplicity_array_d, skip_soap_component_d, &
           rcut_max, n_sites, n_atom_pairs, n_soap, k_max, n_max, l_max, gpu_stream)
   else if( do_derivatives )then
      !   Derivatives of the SOAP descriptor in spherical coordinates
@@ -1182,7 +1195,7 @@ time1 = MPI_wtime()
 
      call gpu_get_soap_der(soap_d, sqrt_dot_p_d, soap_cart_der_d, &
           soap_rad_der_d, soap_azi_der_d, soap_pol_der_d, &
-          thetas_d,phis_d,rjs_d, & 
+          trig_d,rjs_d, &
           multiplicity_array_d, &
           cnk_d, radial_exp_coeff_d, radial_exp_coeff_der_d, angular_exp_coeff_d, &
           angular_exp_coeff_rad_der_d, angular_exp_coeff_azi_der_d, angular_exp_coeff_pol_der_d, rcut_max, &
@@ -1329,8 +1342,7 @@ time2 = MPI_wtime()
   call gpu_free_async(radial_exp_coeff_d, gpu_stream)
   call gpu_free_async(radial_exp_coeff_der_d,gpu_stream)
   call gpu_free_async(angular_exp_coeff_d,gpu_stream)
-  call gpu_free_async(thetas_d,gpu_stream)
-  call gpu_free_async(phis_d,gpu_stream)
+  call gpu_free_async(trig_d,gpu_stream)
   call gpu_free_async(rjs_d,gpu_stream)
   call gpu_free_async(k2_start_d,gpu_stream)
   call gpu_free_async(n_neigh_d,gpu_stream)

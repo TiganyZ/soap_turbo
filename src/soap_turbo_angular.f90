@@ -506,10 +506,9 @@ module soap_turbo_angular
          exp_coeff_pol_der_d,  &
          exp_coeff_rad_der_d,  &
          mask_d,               &
-         phis_d,               &
+         trig_d,               &
          preflm_d,             &
          rjs_d,                &
-         thetas_d,             &
          gpu_stream,           &
          rl_d)
 
@@ -540,10 +539,10 @@ module soap_turbo_angular
  type(c_ptr), intent(inout) :: exp_coeff_pol_der_d
  type(c_ptr), intent(inout) :: exp_coeff_rad_der_d
  type(c_ptr), intent(inout) :: mask_d
- type(c_ptr), intent(inout) :: phis_d
  type(c_ptr), intent(inout) :: preflm_d
  type(c_ptr), intent(inout) :: rjs_d
- type(c_ptr), intent(inout) :: thetas_d
+ ! cos and sin of every pair's theta and phi, from gpu_soap_pair_trig
+ type(c_ptr), intent(inout) :: trig_d
  type(c_ptr), intent(inout) :: gpu_stream
 ! Present: contract mode, exp_coeff_d alone written, and rl_d the per-pair
 ! record of cuda_get_contract_rl, (2*lmax+6)*n_atom_pairs doubles, n_atom_pairs+2 ints.
@@ -590,8 +589,8 @@ module soap_turbo_angular
 
     if( present(rl_d) )then
        call gpu_get_plm_array_global(plm_array_global_d, n_atom_pairs, kmax, &
-              lmax, thetas_d, gpu_stream)
-       call gpu_get_exp_coeff_contract(rjs_d, phis_d, thetas_d, &
+              lmax, trig_d, gpu_stream)
+       call gpu_get_exp_coeff_contract(rjs_d, trig_d, &
                                        mask_d, atom_sigma_in_d, atom_sigma_scaling_d, &
                                        rcut, n_atom_pairs, n_species, lmax, kmax, &
                                        prefl_array_global_d, plm_array_global_d, &
@@ -615,7 +614,7 @@ module soap_turbo_angular
     endif
 
     call gpu_get_plm_array_global(plm_array_global_d, n_atom_pairs, kmax, &
-              lmax, thetas_d, gpu_stream) 
+              lmax, trig_d, gpu_stream)
     
     
     if(do_derivatives) then
@@ -623,12 +622,12 @@ module soap_turbo_angular
        st_plm_array_der_global= kmax_der*n_atom_pairs*sizeof(rcut)
        call gpu_malloc_async(plm_array_der_global_d, st_plm_array_der_global, gpu_stream) 
        call gpu_get_plm_array_global(plm_array_der_global_d, n_atom_pairs, kmax_der, &
-            lmpo, thetas_d, gpu_stream )
+            lmpo, trig_d, gpu_stream )
 
     endif
 
     call gpu_get_exp_coeff_array(eimphi_global_d, &
-                                  rjs_d, phis_d, thetas_d, &
+                                  rjs_d, trig_d, &
                                   mask_d, atom_sigma_in_d, atom_sigma_scaling_d, & 
                                   rcut, n_atom_pairs, n_species, lmax, kmax, &
                                   prefl_array_global_d,plm_array_global_d, &
